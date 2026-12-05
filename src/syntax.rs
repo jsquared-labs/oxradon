@@ -16,23 +16,29 @@
 //!
 //! The wording of errors may differ from CPython's, but an error CPython's
 //! lexer reports is worded by that port, in every file: where Ruff rejects a
-//! file the port has not read, the port reads it then.
+//! file the port has not read, the port reads it then. An f-/t-string
+//! conversion error (`f"{x!z}"`) is worded as CPython words it too.
 //!
 //! `from __future__ import barry_as_FLUFL` (which enables `<>`) is not
 //! supported: Ruff's grammar has no `<>`.
 
+use std::borrow::Cow;
+
 use ruff_python_ast::helpers::body_without_leading_docstring;
-use ruff_python_ast::token::{TokenKind, Tokens};
+use ruff_python_ast::token::{Token, TokenKind, Tokens};
 use ruff_python_ast::visitor::{self, Visitor};
 use ruff_python_ast::{
     Expr, InterpolatedStringElement, InterpolatedStringElements, ModModule, PythonVersion, Stmt,
 };
-use ruff_python_parser::{LexicalErrorType, Mode, ParseErrorType, ParseOptions, Parsed};
-use ruff_text_size::{Ranged, TextSize};
+use ruff_python_parser::{
+    InterpolatedStringErrorType, LexicalErrorType, Mode, ParseError, ParseErrorType, ParseOptions,
+    Parsed,
+};
+use ruff_text_size::{Ranged, TextRange, TextSize};
 
 use crate::error::Error;
 use crate::limits::{MAX_EXPR_NESTING, MAX_FSTRING_LEVEL, MAX_INDENT, MAX_LEVEL, MAX_STR_DIGITS};
-use crate::pyfmt::identifier_error;
+use crate::pyfmt::{identifier_error, py_repr};
 use crate::rawtok;
 use crate::source::{Source, syntax_error};
 
@@ -58,8 +64,9 @@ const FUTURE_FEATURES: [&str; 10] = [
 /// # Errors
 /// The syntax error, laid out as CPython's `msg (<unknown>, line N)`. The
 /// message and line are CPython's for a leading BOM, a NUL, an error its lexer
-/// reports ([`rawtok::prepass`], which adds one refusal of oxradon's own) and
-/// the ported checks; any other error has Ruff's.
+/// reports ([`rawtok::prepass`], which adds one refusal of oxradon's own), an
+/// f-/t-string conversion error and the ported checks; any other error has
+/// Ruff's.
 pub(crate) fn parse(text: &str, src: &Source<'_>) -> Result<Parsed<ModModule>, Error> {
     if text.starts_with('\u{feff}') {
         return Err(syntax_error("invalid non-printable character U+FEFF", 1));
@@ -67,20 +74,24 @@ pub(crate) fn parse(text: &str, src: &Source<'_>) -> Result<Parsed<ModModule>, E
     if text.contains('\0') {
         return Err(Error::new("source code string cannot contain null bytes"));
     }
-    let lexer_error = |error: rawtok::LexError| syntax_error(&error.message, error.line);
     // Where Ruff's lexer could read the text differently from CPython's,
-    // CPython's runs first: its error is the file's error, and otherwise the
-    // bytes the two read differently are respelled for Ruff, in a copy of the
-    // same length. Ruff never sees such a text before that lexer has read it
-    // to the end. Every other text goes to Ruff as it is.
+    // CPython's runs first: bytes the two read differently are respelled for
+    // Ruff, in a copy of the same length. Ruff never sees a byte of a guarded
+    // text that the strict lexer has not accepted and repaired (if the strict
+    // lexer rejects inside an interpolated string, `resolve_lexical_error` may
+    // hand Ruff only the repaired prefix up to `fail_start`). Every other text
+    // goes to Ruff as it is.
     let lexed = rawtok::needs_prepass(text);
-    let repaired = if lexed {
-        let repairs = rawtok::prepass(text).map_err(lexer_error)?;
-        (!repairs.is_empty()).then(|| repairs.apply(text))
+    let repairs = if lexed {
+        match rawtok::prepass(text) {
+            Ok(repairs) => Some(repairs),
+            Err(lexical) => return Err(resolve_lexical_error(text, src, &lexical)),
+        }
     } else {
         None
     };
-    let (message, line, ruffs_unindent) =
+    let repaired = repairs.filter(|r| !r.is_empty()).map(|r| r.apply(text));
+    let (message, line, rival) =
         match parse_and_check(repaired.as_deref().unwrap_or(text), text, src) {
             Ok(parsed) => {
                 // CPython's lexer must accept whatever is accepted here. On the
@@ -99,18 +110,298 @@ pub(crate) fn parse(text: &str, src: &Source<'_>) -> Result<Parsed<ModModule>, E
     // report is usually that lexer's, in CPython's words. (It has already
     // accepted a text it read above.) The exception approximates CPython's
     // (see `LexError::yields_before`): some lexer errors give way to a parser
-    // error on an earlier line, for which Ruff's first error stands in. Ruff's own unindent error cannot: it is
-    // the lexer's error, which the two place differently (after continuation
-    // lines CPython has it on the line the indentation ends on, Ruff on the
-    // line it starts on). Ruff's other lexical errors still stand in: CPython
-    // reads `$` or `?` as a token and its parser reports it.
+    // error on an earlier line, for which Ruff's first error stands in only
+    // when it represents a CPython parser error (`may_stand_in_for_parser`).
+    // Ruff's own lexer errors (such as `IndentationError` or `Eof`, which Ruff
+    // places on the line a continuation starts on rather than ends on) cannot.
     if !lexed
         && let Err(lexical) = rawtok::prepass(text)
-        && (ruffs_unindent || lexical.yields_before.is_none_or(|first| line >= first))
+        && lexical.yields_before.is_none_or(|first| match rival {
+            Rival::Lexer => true,
+            Rival::Parser => line >= first,
+            // CPython's parser asked its lexer for the token here: the
+            // lexer's error is the file's only if it failed by then.
+            Rival::ParserUntil(at) => lexical.fail_start <= at,
+        })
     {
-        return Err(lexer_error(lexical));
+        return Err(resolve_lexical_error(text, src, &lexical));
     }
     Err(syntax_error(message, line))
+}
+
+/// How Ruff's first error competes with a strict-lexer failure to be the
+/// file's error (see `LexError::yields_before`).
+enum Rival {
+    /// An error CPython's own lexer reports: the strict lexer's stands.
+    Lexer,
+    /// Stands in for CPython's parser error, on its line.
+    Parser,
+    /// As `Parser`, where CPython's parser asked for its next token at this
+    /// offset (see [`demanded_token`]).
+    ParserUntil(usize),
+}
+
+/// Whether Ruff's `error` represents an error CPython's parser (rather than its
+/// lexer) reports, so it may stand in for CPython's parser error when competing
+/// with a strict-lexer failure.
+///
+/// Exhaustive over every `LexicalErrorType` variant in `ruff_python_parser`
+/// 0.0.22 so any new variant on upgrade must be classified explicitly.
+fn may_stand_in_for_parser(error: &ParseErrorType) -> bool {
+    match error {
+        ParseErrorType::Lexical(lexical) => match lexical {
+            // CPython's lexer accepts printable ASCII punctuation (`$`, `?`,
+            // `` ` ``) and its parser rejects them; non-ASCII and non-printable
+            // characters are rejected by CPython's lexer.
+            LexicalErrorType::UnrecognizedToken { tok } => matches!(tok, ' '..='~'),
+            // Emitted by Ruff's `string.rs` literal decoder
+            // (`_PyPegen_parse_string` in CPython's parser, not its lexer).
+            LexicalErrorType::UnicodeError
+            | LexicalErrorType::MissingUnicodeLbrace
+            | LexicalErrorType::MissingUnicodeRbrace
+            | LexicalErrorType::StringError
+            | LexicalErrorType::InvalidByteLiteral => true,
+            // CPython's own lexer reports all of these.
+            LexicalErrorType::IndentationError
+            | LexicalErrorType::Eof
+            | LexicalErrorType::LineContinuationError
+            | LexicalErrorType::UnclosedStringError
+            | LexicalErrorType::FStringError(_)
+            | LexicalErrorType::TStringError(_)
+            | LexicalErrorType::OtherError(_) => false,
+        },
+        _ => true,
+    }
+}
+
+/// Turn a strict-lexer failure into its reported syntax error, checking the
+/// repaired prefix for an earlier interpolated-string conversion diagnostic
+/// when the failure occurred inside an active f-/t-string.
+fn resolve_lexical_error(text: &str, src: &Source<'_>, lexical: &rawtok::LexError) -> Error {
+    if let Some(repairs) = &lexical.repairs
+        && let Some(conversion) = conversion_in_prefix(text, src, lexical.fail_start, repairs)
+    {
+        return conversion;
+    }
+    syntax_error(&lexical.message, lexical.line)
+}
+
+/// Check the repaired prefix `0..fail_start` for a CPython interpolated-string
+/// conversion diagnostic that CPython's parser raises before reaching the
+/// lexer failure (`_PyPegen_check_fstring_conversion`).
+///
+/// Safety on guarded inputs: `rawtok::prepass` accepted every byte in
+/// `0..fail_start` and recorded every `{{` and used-tab repair within it;
+/// nothing at or after `fail_start` reaches Ruff.
+fn conversion_in_prefix(
+    text: &str,
+    src: &Source<'_>,
+    fail_start: usize,
+    repairs: &rawtok::Repairs,
+) -> Option<Error> {
+    let prefix = &text[..fail_start];
+    let repaired = (!repairs.is_empty()).then(|| repairs.apply(prefix));
+    let source = repaired.as_deref().unwrap_or(prefix);
+    let options = ParseOptions::from(Mode::Module).with_target_version(PYTHON_VERSION);
+    let parsed = ruff_python_parser::parse_unchecked(source, options);
+
+    // Guard 1: the earliest syntax error must be a Ruff parser conversion
+    // error.
+    let first = parsed.errors().first()?;
+    let (string_kind, conv_kind) = conversion_error_kind(&first.error)?;
+
+    // Guard 2: the conversion token must be real and strictly before
+    // `fail_start`.
+    let loc = first.location;
+    if loc.start().to_usize() >= fail_start {
+        return None;
+    }
+    let tokens = parsed.tokens();
+    match conv_kind {
+        InterpolatedStringErrorType::InvalidConversionFlag => {
+            if loc.is_empty() || token_at(tokens, loc.start())?.kind() == TokenKind::EndOfFile {
+                return None;
+            }
+        }
+        InterpolatedStringErrorType::ConversionFlagNotImmediatelyAfterExclamation => {
+            if loc.end().to_usize() >= fail_start
+                || token_at(tokens, loc.end())?.kind() != TokenKind::Identifier
+            {
+                return None;
+            }
+        }
+        _ => return None,
+    }
+
+    // Guard 3: no earlier version or integer-digit check failed before the
+    // conversion (`future_parse` runs post-AST in CPython, so it is excluded;
+    // Unicode 16 identifiers and stack limits were already checked by prepass).
+    if parsed
+        .unsupported_syntax_errors()
+        .iter()
+        .any(|e| e.range.start() < loc.start())
+    {
+        return None;
+    }
+    for token in tokens {
+        if token.start() >= loc.start() {
+            break;
+        }
+        if token.kind() == TokenKind::Int
+            && check_int_digits(&text[token.range()], token.start()).is_err()
+        {
+            return None;
+        }
+    }
+
+    let (message, line) = format_conversion_error(string_kind, conv_kind, loc, tokens, text, src);
+    Some(syntax_error(message, line))
+}
+
+/// Extract the string prefix and conversion error subtype when `error` is a
+/// Ruff parser conversion diagnostic.
+fn conversion_error_kind(
+    error: &ParseErrorType,
+) -> Option<(&'static str, &InterpolatedStringErrorType)> {
+    match error {
+        ParseErrorType::FStringError(
+            kind @ (InterpolatedStringErrorType::InvalidConversionFlag
+            | InterpolatedStringErrorType::ConversionFlagNotImmediatelyAfterExclamation),
+        ) => Some(("f-string", kind)),
+        ParseErrorType::TStringError(
+            kind @ (InterpolatedStringErrorType::InvalidConversionFlag
+            | InterpolatedStringErrorType::ConversionFlagNotImmediatelyAfterExclamation),
+        ) => Some(("t-string", kind)),
+        _ => None,
+    }
+}
+
+/// Format an f-/t-string conversion diagnostic in CPython 3.14's exact words
+/// (`_PyPegen_check_fstring_conversion`, `Parser/action_helpers.c`).
+fn format_conversion_error(
+    string_kind: &str,
+    conv_kind: &InterpolatedStringErrorType,
+    loc: TextRange,
+    tokens: &Tokens,
+    text: &str,
+    src: &Source<'_>,
+) -> (String, u32) {
+    if matches!(
+        conv_kind,
+        InterpolatedStringErrorType::ConversionFlagNotImmediatelyAfterExclamation
+    ) {
+        return (
+            format!("{string_kind}: conversion type must come right after the exclamation mark"),
+            src.line(loc.start()),
+        );
+    }
+    let Some(token) = token_at(tokens, loc.start()) else {
+        return (
+            format!("{string_kind}: invalid conversion character"),
+            src.line(loc.start()),
+        );
+    };
+    let kind = token.kind();
+    if kind.is_soft_keyword() {
+        // CPython lexes soft keywords (`match`, `case`, `type`, `lazy`) as
+        // `NAME` and checks adjacency before validating the name; Ruff sends
+        // them down its non-name branch without an adjacency check.
+        if let Some(bang) = preceding_exclamation(tokens, loc.start())
+            && bang.end() != loc.start()
+        {
+            return (
+                format!(
+                    "{string_kind}: conversion type must come right after the exclamation mark"
+                ),
+                src.line(bang.start()),
+            );
+        }
+    }
+    if kind == TokenKind::Identifier || kind.is_soft_keyword() {
+        let normalized = normalize_identifier(&text[loc]);
+        return (
+            format!(
+                "{string_kind}: invalid conversion character {}: expected 's', 'r', or 'a'",
+                py_repr(normalized.as_ref())
+            ),
+            src.line(loc.start()),
+        );
+    }
+    if matches!(kind, TokenKind::Colon | TokenKind::Rbrace) {
+        return (
+            format!("{string_kind}: missing conversion character"),
+            src.line(loc.start()),
+        );
+    }
+    (
+        format!("{string_kind}: invalid conversion character"),
+        src.line(loc.start()),
+    )
+}
+
+/// The token starting at `offset` in `tokens`, if any.
+fn token_at(tokens: &Tokens, offset: TextSize) -> Option<&Token> {
+    let slice = tokens.as_ref();
+    let idx = slice.partition_point(|t| t.start() < offset);
+    slice.get(idx).filter(|t| t.start() == offset)
+}
+
+/// The `!` token immediately before `offset`, skipping comments and
+/// non-logical newlines.
+fn preceding_exclamation(tokens: &Tokens, offset: TextSize) -> Option<&Token> {
+    let slice = tokens.as_ref();
+    let idx = slice.partition_point(|t| t.start() < offset);
+    for token in slice[..idx].iter().rev() {
+        match token.kind() {
+            TokenKind::Comment | TokenKind::NonLogicalNewline => {}
+            TokenKind::Exclamation => return Some(token),
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// NFKC-normalize a validated Python identifier using Ruff's identifier
+/// normalizer (no direct `unicode-normalization` dependency). Ruff lexes a
+/// name with a non-ASCII character as a name whatever it normalizes to, as
+/// CPython does: no spelling of `if` here is a keyword.
+fn normalize_identifier(raw: &str) -> Cow<'_, str> {
+    if raw.is_ascii() {
+        return Cow::Borrowed(raw);
+    }
+    let options = ParseOptions::from(Mode::Expression).with_target_version(PYTHON_VERSION);
+    let parsed = ruff_python_parser::parse_unchecked(raw, options);
+    if let ruff_python_ast::Mod::Expression(expr) = parsed.into_syntax()
+        && let Expr::Name(name) = expr.body.as_ref()
+    {
+        return Cow::Owned(name.id.as_str().to_owned());
+    }
+    Cow::Borrowed(raw)
+}
+
+/// Where CPython's parser asked for its next token, when Ruff places
+/// `"Expected an indented block..."` on the compound header's `Newline`
+/// because the next token was a zero-length `Dedent` or `EndOfFile`
+/// (`parser/statement.rs`): the start of the next token that is not trivia,
+/// or the end of the text. `None` for any other error.
+fn demanded_token(e: &ParseError, tokens: &Tokens, text: &str) -> Option<usize> {
+    if !matches!(&e.error, ParseErrorType::OtherError(msg) if msg.starts_with("Expected an indented block"))
+        || token_at(tokens, e.location.start()).is_none_or(|t| t.kind() != TokenKind::Newline)
+    {
+        return None;
+    }
+    let slice = tokens.as_ref();
+    let start = slice.partition_point(|t| t.start() < e.location.end());
+    let next = slice[start..].iter().find(|token| {
+        !matches!(
+            token.kind(),
+            TokenKind::Newline
+                | TokenKind::NonLogicalNewline
+                | TokenKind::Comment
+                | TokenKind::Dedent
+        )
+    });
+    Some(next.map_or(text.len(), |token| token.start().to_usize()))
 }
 
 /// Parse with Ruff and run the ported checks. Ruff reads `source`: `text`
@@ -118,27 +409,36 @@ pub(crate) fn parse(text: &str, src: &Source<'_>) -> Result<Parsed<ModModule>, E
 /// checks read `text`. Positions are the same in both.
 ///
 /// # Errors
-/// The first error's message and line, and whether it is the unindent error of Ruff's lexer.
+/// The first error's message, its line, and how it competes with a
+/// strict-lexer failure.
 fn parse_and_check(
     source: &str,
     text: &str,
     src: &Source<'_>,
-) -> Result<Parsed<ModModule>, (String, u32, bool)> {
+) -> Result<Parsed<ModModule>, (String, u32, Rival)> {
     let options = ParseOptions::from(Mode::Module).with_target_version(PYTHON_VERSION);
     let parsed = ruff_python_parser::parse_unchecked(source, options);
     if let Some(e) = parsed.errors().first() {
-        let ruffs_unindent = matches!(
-            e.error,
-            ParseErrorType::Lexical(LexicalErrorType::IndentationError)
-        );
-        return Err((
-            e.error.to_string(),
-            src.line(e.location.start()),
-            ruffs_unindent,
-        ));
+        if let Some((string_kind, conv_kind)) = conversion_error_kind(&e.error) {
+            let (message, line) = format_conversion_error(
+                string_kind,
+                conv_kind,
+                e.location,
+                parsed.tokens(),
+                text,
+                src,
+            );
+            return Err((message, line, Rival::Parser));
+        }
+        let rival = match demanded_token(e, parsed.tokens(), text) {
+            Some(at) => Rival::ParserUntil(at),
+            None if may_stand_in_for_parser(&e.error) => Rival::Parser,
+            None => Rival::Lexer,
+        };
+        return Err((e.error.to_string(), src.line(e.location.start()), rival));
     }
     if let Some(e) = parsed.unsupported_syntax_errors().first() {
-        return Err((e.to_string(), src.line(e.range.start()), false));
+        return Err((e.to_string(), src.line(e.range.start()), Rival::Parser));
     }
     let parsed = parsed
         .try_into_module()
@@ -162,7 +462,7 @@ fn parse_and_check(
                 Ok(())
             }
         })
-        .map_err(|(message, at)| (message, src.line(at), false))?;
+        .map_err(|(message, at)| (message, src.line(at), Rival::Parser))?;
     Ok(parsed)
 }
 
@@ -523,9 +823,438 @@ mod tests {
         // (4); CPython reports it where the line ends (6), and that is not a parser error.
         let continued = "def f():\n\\\n    y = x or z\n\\\n\\\n  with d:\n  \\\n  y = x or z\n";
         assert_eq!(line(continued), "6");
-        // Ruff's lexer rejects `$` and `?`; CPython's parser does, on that line.
+        // Ruff's lexer rejects `$`, `?` and `` ` ``; CPython's parser does, on
+        // that line.
         assert_eq!(line("a = $\nb = 1\nif x:\n        y\n    z\n"), "1");
         assert_eq!(line("a = ?\nif x:\n        y\n    z\n"), "1");
+        assert_eq!(line("a = `\nif x:\n        y\n    z\n"), "1");
+        // Ruff's literal decoder rejects invalid escapes and non-ASCII bytes;
+        // CPython's parser does, on that line.
+        assert_eq!(line("a = \"\\u12\"\n\\\n\\\n"), "1");
+        assert_eq!(line("a = \"\\Nx\"\n\\\n\\\n"), "1");
+        assert_eq!(line("a = \"\\N{x\"\n\\\n\\\n"), "1");
+        assert_eq!(line("a = b\"é\"\n\\\n\\\n"), "1");
+        // Outermost open bracket stays in `yields_before`: once `{` opens on
+        // line 1, newlines are `NL` and CPython's parser reads through to EOF,
+        // reporting the inner `[` opened on line 2.
+        assert_eq!(line("x = a{\n[\n"), "2");
+        assert_eq!(line("x = {'}'a\nf'{\n"), "2");
+        // Ruff attaches "Expected an indented block" to the header's newline
+        // when the next token is a zero-length Dedent/EOF; CPython reports the
+        // lexer error when nothing sits between the header and the bad indent.
+        assert_eq!(line("def f():\n    if a:\n  pass\n"), "3");
+        assert_eq!(line("def f():\n    if a:\n    # c\n  pass\n"), "4");
+        assert_eq!(line("def f():\n    if a:\n\\\n\\\n  pass\n"), "5");
+        assert_eq!(line("def f():\n    if a:\n\\\n\\\n"), "4");
+        assert_eq!(
+            line("def f():\n    if a:\nx = 1\nif b:\n        y = 1\n    z = 2\n"),
+            "2"
+        );
+        // The lexer's error is the file's only if the lexer failed before it
+        // could hand over the token after the header. Where it fails later
+        // on that token's line, CPython reports the missing block (on line
+        // 3; Ruff names the header's line).
+        for text in [
+            "def f():\n    if a:\nx = (\n",
+            "def f():\n    if a:\nx = 1 \\ 2\n",
+            "def f():\n    if a:\nx = f'}'\n",
+            "def f():\n    if a:\n\n# c\nx = [\n",
+        ] {
+            let error = parse(text, &Source::new(text)).expect_err("an error");
+            assert_eq!(
+                error.message(),
+                "Expected an indented block after `if` statement (<unknown>, line 2)",
+                "{text:?}"
+            );
+        }
+        // It did fail before that token here: a continuation that the file
+        // ends in, and a backslash where the token would start.
+        assert_eq!(line("def f():\n    if a:\n\\\n"), "3");
+        assert_eq!(line("def f():\n    if a:\n\\ x\n"), "3");
+    }
+
+    /// Every `LexicalErrorType` variant in `ruff_python_parser` 0.0.22 is
+    /// classified explicitly against whether CPython's parser or lexer owns it.
+    #[test]
+    fn lexical_error_disposition_is_exhaustive() {
+        use super::may_stand_in_for_parser;
+        use ruff_python_parser::{InterpolatedStringErrorType, LexicalErrorType, ParseErrorType};
+
+        let stands_in = |lex| may_stand_in_for_parser(&ParseErrorType::Lexical(lex));
+        assert!(stands_in(LexicalErrorType::UnrecognizedToken { tok: '$' }));
+        assert!(stands_in(LexicalErrorType::UnrecognizedToken { tok: '?' }));
+        assert!(stands_in(LexicalErrorType::UnrecognizedToken { tok: '`' }));
+        assert!(stands_in(LexicalErrorType::UnicodeError));
+        assert!(stands_in(LexicalErrorType::MissingUnicodeLbrace));
+        assert!(stands_in(LexicalErrorType::MissingUnicodeRbrace));
+        assert!(stands_in(LexicalErrorType::StringError));
+        assert!(stands_in(LexicalErrorType::InvalidByteLiteral));
+
+        assert!(!stands_in(LexicalErrorType::UnrecognizedToken {
+            tok: '©'
+        }));
+        assert!(!stands_in(LexicalErrorType::UnrecognizedToken {
+            tok: '\x01'
+        }));
+        assert!(!stands_in(LexicalErrorType::IndentationError));
+        assert!(!stands_in(LexicalErrorType::Eof));
+        assert!(!stands_in(LexicalErrorType::LineContinuationError));
+        assert!(!stands_in(LexicalErrorType::UnclosedStringError));
+        assert!(!stands_in(LexicalErrorType::FStringError(
+            InterpolatedStringErrorType::SingleRbrace
+        )));
+        assert!(!stands_in(LexicalErrorType::TStringError(
+            InterpolatedStringErrorType::UnterminatedString
+        )));
+        assert!(!stands_in(LexicalErrorType::OtherError("0x".into())));
+    }
+
+    /// Continuation lines reaching EOF report CPython's final continuation
+    /// line on both routes and across line endings.
+    #[test]
+    fn continuation_to_eof_reports_cpythons_line() {
+        let message = |text: &str| {
+            parse(text, &Source::new(text))
+                .expect_err("an error")
+                .into_message()
+        };
+        for ending in ["\n", "\r\n", "\r"] {
+            let two_bs = format!("\\{ending}\\{ending}");
+            assert_eq!(
+                message(&two_bs),
+                "unexpected EOF while parsing (<unknown>, line 2)",
+                "{ending:?}"
+            );
+            let forced = format!("# {{{{{ending}{two_bs}");
+            assert_eq!(
+                message(&forced),
+                "unexpected EOF while parsing (<unknown>, line 3)",
+                "{ending:?}"
+            );
+            let expr = format!("x = 1 \\{ending}\\{ending}");
+            assert_eq!(
+                message(&expr),
+                "unexpected EOF while parsing (<unknown>, line 2)",
+                "{ending:?}"
+            );
+        }
+        assert_eq!(
+            message("\\\n\\"),
+            "unexpected EOF while parsing (<unknown>, line 2)"
+        );
+        assert_eq!(
+            message("    \\\n\\\n"),
+            "unexpected EOF while parsing (<unknown>, line 2)"
+        );
+    }
+
+    /// Interpolated-string conversion diagnostics match CPython's wording and
+    /// precedence on both routes, including soft keywords, NFKC names,
+    /// adjacency, guards, controls and guarded-prefix safety.
+    #[test]
+    fn conversion_diagnostics_follow_cpython() {
+        let message = |text: &str| {
+            parse(text, &Source::new(text))
+                .expect_err("an error")
+                .into_message()
+        };
+        let z_line1 = "f-string: invalid conversion character 'z': expected 's', 'r', or 'a' (<unknown>, line 1)";
+        let adj_line1 = "f-string: conversion type must come right after the exclamation mark (<unknown>, line 1)";
+
+        // Reported conversion cases (plain, forced, same-line, t-string, NFKC).
+        assert_eq!(message("f\"\"\"{x!z\n0b2\n}\"\"\"\n"), z_line1);
+        assert_eq!(
+            message("# {{\nf\"\"\"{x!z\n0b2\n}\"\"\"\n"),
+            "f-string: invalid conversion character 'z': expected 's', 'r', or 'a' (<unknown>, line 2)"
+        );
+        assert_eq!(message("f\"\"\"{x!z 0b2}\"\"\"\n"), z_line1);
+        assert_eq!(message("f\"\"\"{x! z\n0b2\n}\"\"\"\n"), adj_line1);
+        assert_eq!(
+            message("t\"\"\"{x!z\n0b2\n}\"\"\"\n"),
+            "t-string: invalid conversion character 'z': expected 's', 'r', or 'a' (<unknown>, line 1)"
+        );
+        assert_eq!(
+            message("f\"\"\"{x!\u{212a}\n0b2\n}\"\"\"\n"),
+            "f-string: invalid conversion character 'K': expected 's', 'r', or 'a' (<unknown>, line 1)"
+        );
+        // Non-ASCII spelling of a hard keyword (`if` in mathematical bold).
+        assert_eq!(
+            message("f\"{x!\u{1d422}\u{1d41f}\"\n"),
+            "f-string: invalid conversion character 'if': expected 's', 'r', or 'a' (<unknown>, line 1)"
+        );
+        // Soft keywords (`match`, `case`, `type`, `lazy`) adjacent and
+        // separated.
+        for kw in ["match", "case", "type", "lazy", "_"] {
+            assert_eq!(
+                message(&format!("f\"{{x!{kw}}}\"\n")),
+                format!(
+                    "f-string: invalid conversion character '{kw}': expected 's', 'r', or 'a' (<unknown>, line 1)"
+                )
+            );
+            assert_eq!(message(&format!("f\"{{x! {kw}}}\"\n")), adj_line1);
+            assert_eq!(
+                message(&format!("f\"\"\"{{x! {kw}\n0b2\n}}\"\"\"\n")),
+                adj_line1
+            );
+        }
+        // Hard keywords, non-names, missing conversion, multi-char, adjacency
+        // variants.
+        assert_eq!(
+            message("f\"\"\"{x!if\n0b2\n}\"\"\"\n"),
+            "f-string: invalid conversion character (<unknown>, line 1)"
+        );
+        assert_eq!(
+            message("f\"\"\"{x!None\n0b2\n}\"\"\"\n"),
+            "f-string: invalid conversion character (<unknown>, line 1)"
+        );
+        assert_eq!(
+            message("f\"\"\"{x!1\n0b2\n}\"\"\"\n"),
+            "f-string: invalid conversion character (<unknown>, line 1)"
+        );
+        assert_eq!(
+            message("f\"\"\"{x!:\n0b2\n}\"\"\"\n"),
+            "f-string: missing conversion character (<unknown>, line 1)"
+        );
+        assert_eq!(
+            message("f\"\"\"{x!}\n0b2\n}\"\"\"\n"),
+            "f-string: missing conversion character (<unknown>, line 1)"
+        );
+        assert_eq!(
+            message("f\"\"\"{x!za\n0b2\n}\"\"\"\n"),
+            "f-string: invalid conversion character 'za': expected 's', 'r', or 'a' (<unknown>, line 1)"
+        );
+        for sep in [
+            "f\"\"\"{x! s\n0b2\n}\"\"\"\n",
+            "f\"\"\"{x!\nz\n0b2\n}\"\"\"\n",
+            "f\"\"\"{x! # c\nz\n0b2\n}\"\"\"\n",
+            "f\"\"\"{x!\\\nz\n0b2\n}\"\"\"\n",
+        ] {
+            assert_eq!(message(sep), adj_line1, "{sep:?}");
+        }
+        // Separate strings, nested f/t, non-0b2 lexer errors, real repairs
+        // before error.
+        assert_eq!(message("f\"{x!z}\"\nf\"{0b2}\"\n"), z_line1);
+        assert_eq!(message("f\"{x!z}\" + f\"{0b2}\"\n"), z_line1);
+        assert_eq!(message("f\"\"\"{x!z\n'abc\n}\"\"\"\n"), z_line1);
+        assert_eq!(message("f\"\"\"{x!z}\n}\"\"\"\n"), z_line1);
+        assert_eq!(message("f\"\"\"{x!z\n)\n}\"\"\"\n"), z_line1);
+        assert_eq!(message("f\"\"\"{x!z\n"), z_line1);
+        assert_eq!(
+            message("f\"\"\"{t'{x!z}'\n0b2}\"\"\"\n"),
+            "t-string: invalid conversion character 'z': expected 's', 'r', or 'a' (<unknown>, line 1)"
+        );
+        assert_eq!(message("t\"\"\"{f'{x!z}'\n0b2}\"\"\"\n"), z_line1);
+        assert_eq!(
+            message("if x:\n\ty = 1\n\tf\"\"\"{x!z\n0b2\n}\"\"\"\n"),
+            "f-string: invalid conversion character 'z': expected 's', 'r', or 'a' (<unknown>, line 3)"
+        );
+        assert_eq!(
+            message("f'{a:{b}{{x}'\nf\"\"\"{x!z\n0b2\n}\"\"\"\n"),
+            "f-string: invalid conversion character 'z': expected 's', 'r', or 'a' (<unknown>, line 2)"
+        );
+        // `from __future__` runs post-AST in CPython, so `!z` still wins.
+        assert_eq!(
+            message("from __future__ import nope\nf\"\"\"{x!z\n0b2\n}\"\"\"\n"),
+            "f-string: invalid conversion character 'z': expected 's', 'r', or 'a' (<unknown>, line 2)"
+        );
+    }
+
+    /// Controls and soundness guards for the repaired-prefix conversion check.
+    #[test]
+    fn conversion_controls_and_guards_follow_cpython() {
+        let message = |text: &str| {
+            parse(text, &Source::new(text))
+                .expect_err("an error")
+                .into_message()
+        };
+        let z_line1 = "f-string: invalid conversion character 'z': expected 's', 'r', or 'a' (<unknown>, line 1)";
+        // Controls: outside-string, reversed order, missing name, valid NFKC,
+        // literal text, raw-string prefix, guard 3 fail-closed on 4301 digits
+        // / 3.15 syntax.
+        assert_eq!(
+            message("f\"{x!z}\"\n0b2\n"),
+            "invalid digit '2' in binary literal (<unknown>, line 2)"
+        );
+        assert_eq!(
+            message("f\"{0b2!z}\"\n"),
+            "invalid digit '2' in binary literal (<unknown>, line 1)"
+        );
+        assert_eq!(
+            message("f\"\"\"{x!\n0b2\n}\"\"\"\n"),
+            "invalid digit '2' in binary literal (<unknown>, line 2)"
+        );
+        assert_eq!(
+            message("f\"\"\"{x!\n"),
+            "'{' was never closed (<unknown>, line 1)"
+        );
+        assert_eq!(
+            message("f\"\"\"{x!\u{017f}\n0b2\n}\"\"\"\n"),
+            "invalid digit '2' in binary literal (<unknown>, line 2)"
+        );
+        assert_eq!(
+            message("f\"\"\"x!z\n{0b2}\n\"\"\"\n"),
+            "invalid digit '2' in binary literal (<unknown>, line 2)"
+        );
+        assert_eq!(
+            message("f\"\"\"{x:!z\n{0b2}}\"\"\"\n"),
+            "invalid digit '2' in binary literal (<unknown>, line 2)"
+        );
+        assert_eq!(
+            message("f\"\"\"{x != z\n0b2\n}\"\"\"\n"),
+            "invalid digit '2' in binary literal (<unknown>, line 2)"
+        );
+        assert_eq!(
+            message("f\"{x!r'abc\n}\"\n"),
+            "unterminated string literal (detected at line 1) (<unknown>, line 1)"
+        );
+        // Guard 3 fails closed when a 4301-digit literal or unsupported syntax
+        // precedes the conversion.
+        let big = "1".repeat(4301);
+        assert_eq!(
+            message(&format!("f\"\"\"{{{big}!z\n0b2\n}}\"\"\"\n")),
+            "invalid digit '2' in binary literal (<unknown>, line 2)"
+        );
+        assert_eq!(
+            message("lazy import x\nf\"\"\"{x!z\n0b2\n}\"\"\"\n"),
+            "invalid digit '2' in binary literal (<unknown>, line 3)"
+        );
+        // Guarded-prefix safety: a 200,000-paren `{{` bomb AFTER `0b2` never
+        // reaches Ruff's parser.
+        let bomb = format!("{}1{}", "(".repeat(200_000), ")".repeat(200_000));
+        let guarded = format!("f\"\"\"{{x!z\n0b2\n}}\"\"\"\ny = f'{{a:{{b}}{{{{{bomb}}}}}}}'\n");
+        assert_eq!(message(&guarded), z_line1);
+    }
+
+    /// Inputs hitting distinct failure sites inside interpolated strings for
+    /// [`repaired_prefix_safety_premises_hold_across_failure_sites`].
+    const FSTRING_FAILURE_BASES: &[&str] = &[
+        "f\"{0x}\"\n",
+        "f\"{0o8}\"\n",
+        "f\"{0o}\"\n",
+        "f\"{0b2}\"\n",
+        "f\"{0b}\"\n",
+        "f\"{012}\"\n",
+        "f\"{0_}\"\n",
+        "f\"{1__0}\"\n",
+        "f\"{1e+}\"\n",
+        "f\"{1abc}\"\n",
+        "f\"{1jx}\"\n",
+        "f\"{0x1g}\"\n",
+        "f\"}\"\n",
+        "f\"{)}\"\n",
+        "f\"{(]}\"\n",
+        "f\"{\x01}\"\n",
+        "f\"{a©}\"\n",
+        "f\"{uf'a'}\"\n",
+        "f\"{'abc\n}\"\n",
+        "f\"{\"abc\n}\"\n",
+        "f\"\"\"{'abc\n}\"\"\"\n",
+        "f\"\"\"{'''abc\n\"\"\"\n",
+        "f\"{1 \\ 2}\"\n",
+        "f\"\"\"{x \\\n",
+        "f\"\"\"{x\n",
+        "f\"{a:{b:{c:{d}}}}\"\n",
+        "f'{x:a\n}'\n",
+        "f'{x\n",
+        "t\"{0b2}\"\n",
+    ];
+
+    /// Property test for the premises of section 2.3 of the issue #1 spec:
+    /// whenever `rawtok::prepass` fails inside an interpolated string (and not
+    /// via oxradon's tab-continuation refusal), (a) `fail_start` is a UTF-8
+    /// char boundary within the text, (b) every recorded repair ends at or
+    /// before `fail_start`, (c) `rawtok::prepass(&text[..fail_start])` either
+    /// succeeds or fails at `fail_start == prefix.len()` (never earlier), and
+    /// (d) parsing the repaired prefix with Ruff returns.
+    #[test]
+    fn repaired_prefix_safety_premises_hold_across_failure_sites() {
+        use crate::rawtok;
+        use ruff_python_parser::{Mode, ParseOptions, parse_unchecked};
+        use std::collections::BTreeSet;
+
+        let golden_path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/golden/strict-lexer.json"
+        );
+        let golden_text = std::fs::read_to_string(golden_path).expect("strict-lexer.json");
+        let golden: Vec<(String, Option<(String, u32)>)> =
+            serde_json::from_str(&golden_text).expect("JSON");
+
+        let mut inputs: Vec<String> = golden.into_iter().map(|(text, _)| text).collect();
+        inputs.push(format!("f\"{{{}}}\"\n", "(".repeat(201)));
+        inputs.push(format!("{}1{}\n", "f\"{".repeat(150), "}\"".repeat(150)));
+        for base in FSTRING_FAILURE_BASES {
+            for ending in ["\n", "\r\n", "\r"] {
+                let s = base.replace('\n', ending);
+                inputs.push(s.clone());
+                // With a prior `{{` repair.
+                inputs.push(format!("x = f'{{a:{{b}}{{{{c}}}}'{ending}{s}"));
+                // With prior tab indentation repairs.
+                inputs.push(format!("if a:{ending}\tx = 1{ending}\ty = {s}"));
+                // With both `{{` and tab repairs before the failure.
+                inputs.push(format!(
+                    "if a:{ending}\tx = f'{{a:{{b}}{{{{c}}}}'{ending}\ty = {s}"
+                ));
+            }
+        }
+
+        let mut checked = 0usize;
+        let mut distinct_messages = BTreeSet::new();
+        let options = ParseOptions::from(Mode::Module).with_target_version(super::PYTHON_VERSION);
+        for text in &inputs {
+            let Err(err) = rawtok::prepass(text) else {
+                continue;
+            };
+            let Some(repairs) = &err.repairs else {
+                continue;
+            };
+            checked += 1;
+            distinct_messages.insert(err.message.clone());
+
+            // (a) `fail_start` is a UTF-8 char boundary within `text`.
+            assert!(
+                err.fail_start <= text.len() && text.is_char_boundary(err.fail_start),
+                "bad fail_start {} for {text:?}",
+                err.fail_start
+            );
+            // (b) Every recorded repair ends at or before `fail_start`.
+            for &at in &repairs.braces {
+                assert!(
+                    at + 2 <= err.fail_start,
+                    "brace repair at {at} past fail_start {} in {text:?}",
+                    err.fail_start
+                );
+            }
+            for &at in &repairs.tabs {
+                assert!(
+                    at < err.fail_start,
+                    "tab repair at {at} past fail_start {} in {text:?}",
+                    err.fail_start
+                );
+            }
+            // (c) `prepass(&text[..fail_start])` never fails earlier than EOF.
+            let prefix = &text[..err.fail_start];
+            if let Err(prefix_err) = rawtok::prepass(prefix) {
+                assert_eq!(
+                    prefix_err.fail_start,
+                    prefix.len(),
+                    "prefix failed early at {} < {} ({:?}) for {text:?} (orig err: {:?})",
+                    prefix_err.fail_start,
+                    prefix.len(),
+                    prefix_err.message,
+                    err.message
+                );
+            }
+            // (d) Parsing the repaired prefix with Ruff returns cleanly.
+            let repaired = (!repairs.is_empty()).then(|| repairs.apply(prefix));
+            let _ = parse_unchecked(repaired.as_deref().unwrap_or(prefix), options.clone());
+        }
+        assert!(checked >= 200, "too few inside-fstring errors: {checked}");
+        assert!(
+            distinct_messages.len() >= 18,
+            "too few distinct failure messages reached ({}): {distinct_messages:?}",
+            distinct_messages.len()
+        );
     }
 
     /// CPython measures a tab in indentation with tab stops of 8 and of 1.

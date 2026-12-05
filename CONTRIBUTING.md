@@ -104,7 +104,7 @@ difference.
 | `PYTHON scripts/fuzz_strings.py RADON OXRADON` | f-/t-string concatenations, which decide `endline` |
 | `PYTHON -I scripts/check_acceptance.py OXRADON` | accepts exactly what `ast.parse` accepts (CPython 3.14 is the oracle; radon is not needed) |
 | `PYTHON -I scripts/check_identifiers.py OXRADON` | accepts a character in a name exactly when CPython 3.14 does (radon is not needed) |
-| `PYTHON -I scripts/check_lexer.py RADON OXRADON` | the port of CPython's lexer that runs before Ruff (`rawtok::prepass`) against CPython's own: tab indentation, format specs, numbers, brackets, names and strings, valid and not (`--record` rewrites `tests/golden/strict-lexer.json`) |
+| `PYTHON -I scripts/check_lexer.py RADON OXRADON` | the port of CPython's lexer that runs before Ruff (`rawtok::prepass`) against CPython's own: tab indentation, format specs, numbers, brackets, names and strings, valid and not; and, on a fixed list of files, the error reported when a file ends in a continuation or has an f-/t-string conversion error (`--record` rewrites `tests/golden/strict-lexer.json`) |
 | `PYTHON scripts/bench.py RADON OXRADON --command cc PATH` | speed, best of several runs |
 
 `scripts/chart.py` draws the README's chart from `docs/bench.json`. oxradon's bars are drawn 3
@@ -172,7 +172,10 @@ yank or delete, so a broken release is fixed with a new version.
   after a nested field (text to CPython, a field to Ruff), and tabs in indentation (tab stops
   of 8 and 1 in CPython, 2 and 1 in Ruff). A port of CPython's lexer (`rawtok::prepass`) runs
   first on the files that could have either, rejects what CPython rejects, and marks those
-  bytes. The copy has the same length, so every position still refers to the original text.
-  On any other file the same lexer runs only after Ruff has reported an error, to word the
-  error as CPython does when it is one CPython's lexer reports.
+  bytes. Ruff never sees a byte of a guarded file that the strict lexer has not accepted and
+  repaired: if the strict lexer rejects inside an interpolated string, `syntax::parse` may hand
+  Ruff only the repaired prefix up to the start of the failing token or construct, to check for
+  an earlier conversion diagnostic. The copy has the same length, so every position still refers
+  to the original text. On any other file the same lexer runs only after Ruff has reported an
+  error, to word the error as CPython does when it is one CPython's lexer reports.
 - A path that does not exist is skipped silently, with exit status 0. radon does the same.
