@@ -1,9 +1,9 @@
 name: Release
 
-# Builds, tests and publishes oxradon. The rules are Spec P (revision 3):
+# Builds, tests and publishes oxradon. The rules:
 # - jsquared-labs/oxradon-ci, started by hand, with a pre-release version: TestPyPI only;
 # - jsquared-labs/oxradon, on the tag v<Cargo.toml version>: crates.io, then PyPI, each waiting
-#   for Rob's approval in its GitHub environment;
+#   for a maintainer's approval in its GitHub environment;
 # - anything else stops in the first job.
 # Every wheel is built once, tested as installed, and published byte for byte as tested. Jobs that
 # can publish compile nothing. To recover from a failed upload, re-run the failed jobs of the same

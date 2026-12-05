@@ -1159,7 +1159,7 @@ mod tests {
         "t\"{0b2}\"\n",
     ];
 
-    /// Property test for the premises of section 2.3 of the issue #1 spec:
+    /// Property test for the premises the repaired-prefix check relies on:
     /// whenever `rawtok::prepass` fails inside an interpolated string (and not
     /// via oxradon's tab-continuation refusal), (a) `fail_start` is a UTF-8
     /// char boundary within the text, (b) every recorded repair ends at or

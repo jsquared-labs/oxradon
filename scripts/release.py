@@ -16,7 +16,7 @@ Usage: python3 scripts/release.py COMMAND [ARGS]
   crates-io VERSION CRATE    whether VERSION is on crates.io: `absent`, or `published` when its
                              checksum equals CRATE's SHA-256 (refused when it differs)
 
-The rules are in the spec (Spec P, revision 3): one version source (Cargo.toml), six wheels,
+The rules: one version source (Cargo.toml), six wheels,
 no sdist, and the published files are the tested files.
 """
 

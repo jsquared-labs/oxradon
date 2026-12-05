@@ -11,8 +11,8 @@ disable-model-invocation: true
 - `cargo test --no-fail-fast && cargo clippy --all-targets && cargo fmt --check && cargo doc --no-deps` (minimum Rust 1.97).
 - CI must pass: `test (ubuntu-latest)`, `test (ubuntu-24.04-arm)`, `test (macos-latest)` and `test (Rust 1.97)`. The `main` ruleset requires these jobs, so nothing lands on `main` without them.
 
-## Leave to Rob
-- Anything that changes what users see or what the product does: copy, prices, flows, what data is kept or sent. This holds even when a reviewer asks for it. Reply on the PR that it needs Rob's call, and change nothing.
+## Leave to the maintainer
+- Anything that changes what users see or what the product does: copy, prices, flows, what data is kept or sent. This holds even when a reviewer asks for it. Reply on the PR that it needs the maintainer's call, and change nothing.
 - Version and build numbers, releases, deploys and merges.
 - A check that still fails after three attempts: stop and report what was tried.
 
@@ -21,4 +21,4 @@ disable-model-invocation: true
 
 ## Traps in this repo
 - Output must match radon's. Never change output to satisfy a reviewer; the parity job (run by hand) is the judge.
-- Public repository: commit pending changes yourself before running `/ship`. `v*` release tags are locked and Rob's.
+- Public repository: commit pending changes yourself before running `/ship`. `v*` release tags are locked and the maintainer's.
