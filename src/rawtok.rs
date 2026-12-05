@@ -159,6 +159,7 @@ pub(crate) fn prepass(text: &str) -> Result<Repairs, LexError> {
         // `tok_nextc` stops when a line's column reaches `INT_MAX`.
         lexer.fail_at(
             0,
+            0,
             format_args!("Parser column offset overflow - source line is too big"),
         )
     } else {
@@ -401,10 +402,20 @@ pub(crate) struct LexError {
     /// parser got, keeps the parser's error for any lexer error inside an
     /// f-string, and for a status code compares the innermost open bracket's
     /// line. Here Ruff's first error line stands in for the parser's progress,
-    /// so a file with both kinds of error can name a different one than radon
-    /// (`f"""{x!z` / `0b2` / `}"""`). Revisit with the error-line fix in
-    /// `syntax::parse`.
+    /// so general mixed-error ordering remains open; conversion diagnostics
+    /// inside an interpolated string are resolved separately via a repaired
+    /// prefix up to [`Self::fail_start`].
     pub(crate) yields_before: Option<u32>,
+    /// Byte offset where the failing token or construct starts in the input
+    /// (or `bytes.len()` at EOF). Always a UTF-8 char boundary; every repair in
+    /// [`Self::repairs`] ends at or before this offset.
+    pub(crate) fail_start: usize,
+    /// Whether the lexer was inside an active f-string or t-string
+    /// (`INSIDE_FSTRING`) when it failed.
+    pub(crate) inside_fstring: bool,
+    /// Repairs already recorded for `0..fail_start` when
+    /// `inside_fstring && !policy` (empty otherwise).
+    pub(crate) repairs: Repairs,
 }
 
 /// How the lexer reports an error.
@@ -590,9 +601,16 @@ impl<'a> Lexer<'a> {
     }
 
     /// Fail, keeping the error in strict mode: `message` on the line of the
-    /// byte at `offset`.
+    /// byte at `offset`, with `fail_start` marking where the failing token or
+    /// construct starts.
     #[cold]
-    fn report<T>(&mut self, offset: usize, message: fmt::Arguments, signal: Signal) -> Lexed<T> {
+    fn report<T>(
+        &mut self,
+        offset: usize,
+        fail_start: usize,
+        message: fmt::Arguments,
+        signal: Signal,
+    ) -> Lexed<T> {
         // `raw` fails often (every buffer that ends inside a statement) and
         // reads no message: it must not pay for one.
         if self.strict.is_none() {
@@ -600,22 +618,36 @@ impl<'a> Lexer<'a> {
         }
         let line = |offset: usize| u32::try_from(self.line_of(offset)).unwrap_or(u32::MAX);
         let fstring = self.state.modes.get(1).map(|outermost| outermost.start);
+        // Outermost open bracket: once a bracket opens on line L, newlines are
+        // `NL` until it closes, so CPython's parser can read through to EOF and
+        // report an inner bracket opened on a later line (`x = a{\n[\n`).
         let bracket = (self.strict.as_ref())
             .and_then(|_| self.state.brackets.first())
             .map(|&(_, at)| at);
-        let yields = signal == Signal::Status || (signal == Signal::Raised && fstring.is_some());
-        // Where what the lexer failed in begins: the outermost bracket or
-        // f-string still open, if that is before the error.
+        let inside_fstring = fstring.is_some();
+        let yields = signal == Signal::Status || (signal == Signal::Raised && inside_fstring);
+        // Where what the lexer failed in begins: the outermost open bracket or
+        // f-string, if that is before the error.
         let begins = [Some(offset), fstring, bracket].into_iter().flatten().min();
         let yields_before = begins.filter(|_| yields).map(line);
-        let error = LexError {
-            message: message.to_string(),
-            line: line(offset),
-            policy: signal == Signal::Refusal,
-            yields_before,
-        };
+        let policy = signal == Signal::Refusal;
+        let fail_start = fail_start.min(self.bytes.len());
+        let err_line = line(offset);
         if let Some(strict) = &mut self.strict {
-            strict.error = Some(error);
+            let repairs = if inside_fstring && !policy {
+                std::mem::take(&mut strict.repairs)
+            } else {
+                Repairs::default()
+            };
+            strict.error = Some(LexError {
+                message: message.to_string(),
+                line: err_line,
+                policy,
+                yields_before,
+                fail_start,
+                inside_fstring,
+                repairs,
+            });
         }
         Err(Failed)
     }
@@ -625,31 +657,45 @@ impl<'a> Lexer<'a> {
         self.high.max(self.state.cur).saturating_sub(1)
     }
 
-    /// Fail with CPython's `message`, on the line of the byte at `offset`.
-    fn fail_at<T>(&mut self, offset: usize, message: fmt::Arguments) -> Lexed<T> {
-        self.report(offset, message, Signal::Raised)
+    /// Fail with CPython's `message`, on the line of the byte at `offset`,
+    /// with the failing construct starting at `fail_start`.
+    fn fail_at<T>(
+        &mut self,
+        offset: usize,
+        fail_start: usize,
+        message: fmt::Arguments,
+    ) -> Lexed<T> {
+        self.report(offset, fail_start, message, Signal::Raised)
     }
 
-    /// Fail with CPython's `message` on the current line.
-    fn fail<T>(&mut self, message: fmt::Arguments) -> Lexed<T> {
-        self.report(self.here(), message, Signal::Raised)
+    /// Fail with CPython's `message` on the current line, with the failing
+    /// token starting at `fail_start`.
+    fn fail<T>(&mut self, fail_start: usize, message: fmt::Arguments) -> Lexed<T> {
+        self.report(self.here(), fail_start, message, Signal::Raised)
     }
 
     /// Fail with a status code, which the parser words as `message`, on the
-    /// current line.
-    fn fail_with_status<T>(&mut self, message: &str) -> Lexed<T> {
-        self.report(self.here(), format_args!("{message}"), Signal::Status)
+    /// current line, with the failing construct starting at `fail_start`.
+    fn fail_with_status<T>(&mut self, fail_start: usize, message: &str) -> Lexed<T> {
+        self.report(
+            self.here(),
+            fail_start,
+            format_args!("{message}"),
+            Signal::Status,
+        )
     }
 
     /// `E_EOF`: the input ended inside a statement.
     fn fail_at_eof<T>(&mut self) -> Lexed<T> {
+        let eof = self.bytes.len();
         match (self.strict.as_ref()).and_then(|_| self.state.brackets.last().copied()) {
             Some((bracket, at)) => self.report(
                 at,
+                eof,
                 format_args!("'{}' was never closed", char::from(bracket)),
                 Signal::Status,
             ),
-            None => self.fail_with_status("unexpected EOF while parsing"),
+            None => self.fail_with_status(eof, "unexpected EOF while parsing"),
         }
     }
 
@@ -674,13 +720,16 @@ impl<'a> Lexer<'a> {
 
     /// `tok_continuation_line`: a backslash must end its line, and the next
     /// line must exist.
-    fn continuation_line(&mut self) -> Lexed<()> {
+    fn continuation_line(&mut self, backslash_at: usize) -> Lexed<()> {
         let mut c = self.nextc();
         if is(c, b'\r') {
             c = self.nextc();
         }
         if !is(c, b'\n') {
-            return self.fail_with_status("unexpected character after line continuation character");
+            return self.fail_with_status(
+                backslash_at,
+                "unexpected character after line continuation character",
+            );
         }
         let c = self.nextc();
         if c == EOF {
@@ -697,6 +746,7 @@ impl<'a> Lexer<'a> {
     /// tab stops of 8 (`col`) and of 1 (`altcol`), and its checks that the two
     /// agree about every line the indentation of which counts.
     fn indentation(&mut self) -> Lexed<()> {
+        let indent_start = self.state.cur;
         let (mut col, mut altcol) = (0_usize, 0_usize);
         // `cont_line_col`, and whether the two columns differed where it was
         // set.
@@ -725,7 +775,7 @@ impl<'a> Lexer<'a> {
                 if continued.is_none() && col != 0 {
                     continued = Some((col, col != altcol));
                 }
-                self.continuation_line()?;
+                self.continuation_line(self.state.cur - 1)?;
             } else {
                 self.backup(c);
                 break c;
@@ -741,7 +791,12 @@ impl<'a> Lexer<'a> {
             if differed {
                 // oxradon's own refusal: Ruff cannot be handed this column in
                 // the same bytes.
-                return self.report(self.here(), format_args!("{TAB_ERROR}"), Signal::Refusal);
+                return self.report(
+                    self.here(),
+                    indent_start,
+                    format_args!("{TAB_ERROR}"),
+                    Signal::Refusal,
+                );
             }
             col = column;
             altcol = column;
@@ -752,7 +807,7 @@ impl<'a> Lexer<'a> {
         };
         match checked {
             Ok(()) => Ok(()),
-            Err(message) => self.fail_with_status(message),
+            Err(message) => self.fail_with_status(indent_start, message),
         }
     }
 
@@ -799,7 +854,7 @@ impl<'a> Lexer<'a> {
             if is(c, b'.') {
                 let c = self.nextc();
                 if is_digit(c) {
-                    return self.fraction(c);
+                    return self.fraction(c, start);
                 }
                 if is(c, b'.') {
                     let c = self.nextc();
@@ -814,22 +869,22 @@ impl<'a> Lexer<'a> {
                 return Ok(Tok::Other); // DOT
             }
             if is_digit(c) {
-                return self.number(c);
+                return self.number(c, start);
             }
             if is(c, b'\'') || is(c, b'"') {
                 return self.string(c, start);
             }
             if is(c, b'\\') {
-                self.continuation_line()?;
+                self.continuation_line(start)?;
                 continue;
             }
-            return self.operator(c);
+            return self.operator(c, start);
         }
     }
 
     /// From `/* Punctuation character */` on: f-string format-spec colons,
     /// operators, brackets.
-    fn operator(&mut self, c: i32) -> Lexed<Tok> {
+    fn operator(&mut self, c: i32, start: usize) -> Lexed<Tok> {
         let inside = self.inside_fstring();
         let is_punctuation = is(c, b':') || is(c, b'}') || is(c, b'!') || is(c, b'{');
         if is_punctuation && inside && self.top().in_expr() {
@@ -856,7 +911,7 @@ impl<'a> Lexer<'a> {
         match byte(c) {
             b'(' | b'[' | b'{' => {
                 if self.state.level >= MAX_LEVEL {
-                    return self.fail(format_args!("too many nested parentheses"));
+                    return self.fail(start, format_args!("too many nested parentheses"));
                 }
                 let at = self.state.cur - 1;
                 self.state.brackets.push((byte(c), at));
@@ -868,15 +923,19 @@ impl<'a> Lexer<'a> {
             b')' | b']' | b'}' => {
                 if inside && self.top().depth == 0 && is(c, b'}') {
                     let prefix = self.top().prefix();
-                    return self.fail(format_args!("{prefix}-string: single '}}' is not allowed"));
+                    return self.fail(
+                        start,
+                        format_args!("{prefix}-string: single '}}' is not allowed"),
+                    );
                 }
-                self.close_bracket(byte(c), inside)?;
+                self.close_bracket(byte(c), inside, start)?;
                 if inside {
                     let mode = self.top();
                     mode.depth -= 1;
                     if mode.depth < 0 {
                         let prefix = mode.prefix();
-                        return self.fail(format_args!("{prefix}-string: unmatched '{closer}'"));
+                        return self
+                            .fail(start, format_args!("{prefix}-string: unmatched '{closer}'"));
                     }
                     if is(c, b'}') && mode.depth == mode.expr_start {
                         mode.expr_start -= 1;
@@ -891,7 +950,10 @@ impl<'a> Lexer<'a> {
         // `Py_UNICODE_ISPRINTABLE` on an ASCII byte (bytes >= 0x80 start
         // identifiers).
         if !(0x20..0x7f).contains(&c) {
-            return self.fail(format_args!("invalid non-printable character U+{c:04X}"));
+            return self.fail(
+                start,
+                format_args!("invalid non-printable character U+{c:04X}"),
+            );
         }
         Ok(match byte(c) {
             b':' => Tok::Colon,
@@ -904,12 +966,12 @@ impl<'a> Lexer<'a> {
     /// it must be the matching one. `tokenize` mode allows unmatched and
     /// mismatched closers, except (since CPython 3.14.10) one that closes a
     /// field's own `{`.
-    fn close_bracket(&mut self, closer: u8, inside: bool) -> Lexed<()> {
+    fn close_bracket(&mut self, closer: u8, inside: bool, start: usize) -> Lexed<()> {
         let strict = self.strict.is_some();
         let closer_char = char::from(closer);
         let Some((opener, at)) = self.state.brackets.pop() else {
             if strict {
-                return self.fail(format_args!("unmatched '{closer_char}'"));
+                return self.fail(start, format_args!("unmatched '{closer_char}'"));
             }
             return Ok(());
         };
@@ -925,7 +987,10 @@ impl<'a> Lexer<'a> {
             let mode = *self.top();
             if mode.depth - 1 == mode.expr_start {
                 let prefix = mode.prefix();
-                return self.fail(format_args!("{prefix}-string: unmatched '{closer_char}'"));
+                return self.fail(
+                    start,
+                    format_args!("{prefix}-string: unmatched '{closer_char}'"),
+                );
             }
         }
         if !strict {
@@ -938,10 +1003,13 @@ impl<'a> Lexer<'a> {
         } else {
             format!(" on line {opened_on}")
         };
-        self.fail(format_args!(
-            "closing parenthesis '{closer_char}' does not match opening parenthesis \
-             '{opener_char}'{elsewhere}"
-        ))
+        self.fail(
+            start,
+            format_args!(
+                "closing parenthesis '{closer_char}' does not match opening parenthesis \
+                 '{opener_char}'{elsewhere}"
+            ),
+        )
     }
 
     /// `verify_identifier`, for the name that starts at `start` and has a
@@ -952,7 +1020,7 @@ impl<'a> Lexer<'a> {
             .expect("a name is whole characters of a str");
         match identifier_error(name) {
             None => Ok(()),
-            Some(message) => self.fail(format_args!("{message}")),
+            Some(message) => self.fail(start, format_args!("{message}")),
         }
     }
 
@@ -984,9 +1052,10 @@ impl<'a> Lexer<'a> {
                     (saw_f && saw_t, "f", "t"),
                 ];
                 if let Some((_, first, second)) = incompatible.iter().find(|pair| pair.0) {
-                    return self.fail(format_args!(
-                        "'{first}' and '{second}' prefixes are incompatible"
-                    ));
+                    return self.fail(
+                        start,
+                        format_args!("'{first}' and '{second}' prefixes are incompatible"),
+                    );
                 }
                 if saw_f || saw_t {
                     return self.fstring_start(c, start);
@@ -1024,7 +1093,10 @@ impl<'a> Lexer<'a> {
             self.backup(after_quote);
         }
         if self.state.modes.len() >= MAX_FSTRING_LEVEL {
-            return self.fail(format_args!("too many nested f-strings or t-strings"));
+            return self.fail(
+                start,
+                format_args!("too many nested f-strings or t-strings"),
+            );
         }
         let prefix = |i: usize| self.bytes.get(start + i).map(u8::to_ascii_lowercase);
         let (raw, template) = match prefix(0) {
@@ -1108,7 +1180,11 @@ impl<'a> Lexer<'a> {
         let mode = *self.top();
         if self.inside_fstring() && mode.quote == quote && mode.quote_size == quote_size {
             let prefix = mode.prefix();
-            return self.fail_at(start, format_args!("{prefix}-string: expecting '}}'"));
+            return self.fail_at(
+                start,
+                start,
+                format_args!("{prefix}-string: expecting '}}'"),
+            );
         }
         let (triple, hint) = match (quote_size, has_escaped_quote) {
             (3, _) => ("triple-quoted ", ""),
@@ -1117,15 +1193,16 @@ impl<'a> Lexer<'a> {
         };
         self.fail_at(
             start,
+            start,
             format_args!("unterminated {triple}string literal (detected at line {detected}){hint}"),
         )
     }
 
-    /// A number starting with the digit `c`.
-    fn number(&mut self, c: i32) -> Lexed<Tok> {
+    /// A number starting with the digit `c` at `start`.
+    fn number(&mut self, c: i32, start: usize) -> Lexed<Tok> {
         if !is(c, b'0') {
-            let c = self.decimal_tail()?;
-            return self.after_integer(c);
+            let c = self.decimal_tail(start)?;
+            return self.after_integer(c, start);
         }
         let mut c = self.nextc();
         let radix = byte(c).to_ascii_lowercase();
@@ -1137,7 +1214,7 @@ impl<'a> Lexer<'a> {
                 }
                 if !is_xdigit(c) {
                     self.backup(c);
-                    return self.fail(format_args!("invalid hexadecimal literal"));
+                    return self.fail(start, format_args!("invalid hexadecimal literal"));
                 }
                 loop {
                     c = self.nextc();
@@ -1149,7 +1226,7 @@ impl<'a> Lexer<'a> {
                     break;
                 }
             }
-            self.verify_end_of_number(c, "hexadecimal")?;
+            self.verify_end_of_number(c, "hexadecimal", start)?;
         } else if radix == b'o' || radix == b'b' {
             let (top, kind) = if radix == b'o' {
                 (b'8', "octal")
@@ -1165,13 +1242,13 @@ impl<'a> Lexer<'a> {
                 }
                 if !in_radix(c) {
                     if is_digit(c) {
-                        return self.fail(format_args!(
-                            "invalid digit '{}' in {kind} literal",
-                            digit(c)
-                        ));
+                        return self.fail(
+                            start,
+                            format_args!("invalid digit '{}' in {kind} literal", digit(c)),
+                        );
                     }
                     self.backup(c);
-                    return self.fail(format_args!("invalid {kind} literal"));
+                    return self.fail(start, format_args!("invalid {kind} literal"));
                 }
                 loop {
                     c = self.nextc();
@@ -1184,12 +1261,12 @@ impl<'a> Lexer<'a> {
                 }
             }
             if is_digit(c) {
-                return self.fail(format_args!(
-                    "invalid digit '{}' in {kind} literal",
-                    digit(c)
-                ));
+                return self.fail(
+                    start,
+                    format_args!("invalid digit '{}' in {kind} literal", digit(c)),
+                );
             }
-            self.verify_end_of_number(c, kind)?;
+            self.verify_end_of_number(c, kind, start)?;
         } else {
             // Zeros, then perhaps more digits.
             loop {
@@ -1197,7 +1274,7 @@ impl<'a> Lexer<'a> {
                     c = self.nextc();
                     if !is_digit(c) {
                         self.backup(c);
-                        return self.fail(format_args!("invalid decimal literal"));
+                        return self.fail(start, format_args!("invalid decimal literal"));
                     }
                 }
                 if !is(c, b'0') {
@@ -1207,18 +1284,21 @@ impl<'a> Lexer<'a> {
             }
             let nonzero = is_digit(c);
             if nonzero {
-                c = self.decimal_tail()?;
+                c = self.decimal_tail(start)?;
             }
             // Old-style octal is allowed in `tokenize` mode.
             let goes_on = matches!(byte(c), b'.' | b'e' | b'E' | b'j' | b'J') && c != EOF;
             if nonzero && !goes_on && self.strict.is_some() {
                 self.backup(c);
-                return self.fail(format_args!(
-                    "leading zeros in decimal integer literals are not permitted; \
-                     use an 0o prefix for octal integers"
-                ));
+                return self.fail(
+                    start,
+                    format_args!(
+                        "leading zeros in decimal integer literals are not permitted; \
+                         use an 0o prefix for octal integers"
+                    ),
+                );
             }
-            return self.after_integer(c);
+            return self.after_integer(c, start);
         }
         self.backup(c);
         Ok(Tok::Other)
@@ -1249,7 +1329,7 @@ impl<'a> Lexer<'a> {
     /// `verify_end_of_number`, `c` being the byte after the number: in strict
     /// mode a name may not follow a number directly, except one of the
     /// keywords CPython only warns about.
-    fn verify_end_of_number(&mut self, c: i32, kind: &str) -> Lexed<()> {
+    fn verify_end_of_number(&mut self, c: i32, kind: &str, start: usize) -> Lexed<()> {
         if self.strict.is_none() || c == EOF {
             return Ok(());
         }
@@ -1268,14 +1348,14 @@ impl<'a> Lexer<'a> {
         };
         if !keyword && c < 0x80 && is_identifier_char(c) {
             self.backup(c);
-            return self.fail(format_args!("invalid {kind} literal"));
+            return self.fail(start, format_args!("invalid {kind} literal"));
         }
         Ok(())
     }
 
     /// `tok_decimal_tail`, the first digit already read: digits with single `_`
     /// separators. Returns the byte after them.
-    fn decimal_tail(&mut self) -> Lexed<i32> {
+    fn decimal_tail(&mut self, start: usize) -> Lexed<i32> {
         loop {
             let mut c;
             loop {
@@ -1290,30 +1370,30 @@ impl<'a> Lexer<'a> {
             c = self.nextc();
             if !is_digit(c) {
                 self.backup(c);
-                return self.fail(format_args!("invalid decimal literal"));
+                return self.fail(start, format_args!("invalid decimal literal"));
             }
         }
     }
 
     /// After a decimal integer part: `c` is the byte following it.
-    fn after_integer(&mut self, c: i32) -> Lexed<Tok> {
+    fn after_integer(&mut self, c: i32, start: usize) -> Lexed<Tok> {
         if is(c, b'.') {
             let c = self.nextc();
-            return self.fraction(c);
+            return self.fraction(c, start);
         }
-        self.exponent(c)
+        self.exponent(c, start)
     }
 
     /// `fraction:`, after the `.`: `c` is the byte following it.
-    fn fraction(&mut self, mut c: i32) -> Lexed<Tok> {
+    fn fraction(&mut self, mut c: i32, start: usize) -> Lexed<Tok> {
         if is_digit(c) {
-            c = self.decimal_tail()?;
+            c = self.decimal_tail(start)?;
         }
-        self.exponent(c)
+        self.exponent(c, start)
     }
 
     /// The optional exponent and `j` suffix; `c` is the next byte.
-    fn exponent(&mut self, mut c: i32) -> Lexed<Tok> {
+    fn exponent(&mut self, mut c: i32, start: usize) -> Lexed<Tok> {
         if is(c, b'e') || is(c, b'E') {
             let e = c;
             c = self.nextc();
@@ -1321,22 +1401,22 @@ impl<'a> Lexer<'a> {
                 c = self.nextc();
                 if !is_digit(c) {
                     self.backup(c);
-                    return self.fail(format_args!("invalid decimal literal"));
+                    return self.fail(start, format_args!("invalid decimal literal"));
                 }
             } else if !is_digit(c) {
                 // Not an exponent: the number ends before the `e`.
                 self.backup(c);
-                self.verify_end_of_number(e, "decimal")?;
+                self.verify_end_of_number(e, "decimal", start)?;
                 self.backup(e);
                 return Ok(Tok::Other);
             }
-            c = self.decimal_tail()?;
+            c = self.decimal_tail(start)?;
         }
         if is(c, b'j') || is(c, b'J') {
             c = self.nextc();
-            self.verify_end_of_number(c, "imaginary")?;
+            self.verify_end_of_number(c, "imaginary", start)?;
         } else {
-            self.verify_end_of_number(c, "decimal")?;
+            self.verify_end_of_number(c, "decimal", start)?;
         }
         self.backup(c);
         Ok(Tok::Other)
@@ -1377,13 +1457,15 @@ impl<'a> Lexer<'a> {
     /// A `{` that starts a replacement field: back to regular mode, one
     /// level deeper.
     fn start_field(&mut self) -> Lexed<()> {
+        let brace_at = self.state.cur;
         let mode = self.top();
         mode.expr_start += 1;
         if mode.expr_start >= MAX_EXPR_NESTING {
             let prefix = mode.prefix();
-            return self.fail(format_args!(
-                "{prefix}-string: expressions nested too deeply"
-            ));
+            return self.fail(
+                brace_at,
+                format_args!("{prefix}-string: expressions nested too deeply"),
+            );
         }
         mode.kind = Kind::Regular;
         Ok(())
@@ -1392,7 +1474,7 @@ impl<'a> Lexer<'a> {
     /// The error for an f-/t-string that never ends: reported on its first
     /// line, naming the line where the lexer gave up.
     #[cold]
-    fn unterminated_fstring<T>(&mut self, mode: Mode) -> Lexed<T> {
+    fn unterminated_fstring<T>(&mut self, mode: Mode, fail_start: usize) -> Lexed<T> {
         if self.strict.is_none() {
             return Err(Failed);
         }
@@ -1404,6 +1486,7 @@ impl<'a> Lexer<'a> {
         };
         self.fail_at(
             mode.start,
+            fail_start,
             format_args!(
                 "unterminated {triple}{prefix}-string literal (detected at line {detected})"
             ),
@@ -1426,15 +1509,29 @@ impl<'a> Lexer<'a> {
             let mode = *self.top();
             let in_format_spec = mode.in_format_spec && mode.in_expr();
             if c == EOF || (quote_size == 1 && is(c, b'\n')) {
+                // For a real `\r\n`, back up past `\r` so slicing at
+                // `fail_start` does not turn `\r` into a lone-CR newline.
+                let fail_start = if is(c, b'\n') {
+                    let mut at = self.state.cur.saturating_sub(1).min(self.bytes.len());
+                    if at > 0 && self.bytes[at - 1] == b'\r' {
+                        at -= 1;
+                    }
+                    at
+                } else {
+                    self.bytes.len()
+                };
                 // A newline in a single-quoted format spec, or unterminated.
                 if in_format_spec && is(c, b'\n') {
                     let prefix = mode.prefix();
-                    return self.fail(format_args!(
-                        "{prefix}-string: newlines are not allowed in format specifiers \
-                         for single quoted {prefix}-strings"
-                    ));
+                    return self.fail(
+                        fail_start,
+                        format_args!(
+                            "{prefix}-string: newlines are not allowed in format specifiers \
+                             for single quoted {prefix}-strings"
+                        ),
+                    );
                 }
-                return self.unterminated_fstring(mode);
+                return self.unterminated_fstring(mode, fail_start);
             }
             if c == quote {
                 end_quote_size += 1;
