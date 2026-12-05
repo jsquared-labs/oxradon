@@ -2,7 +2,8 @@
 
 Thanks for wanting to help. oxradon is a port of radon 6.0.1 running on CPython 3.14.10, and the
 aim is output that matches radon's byte for byte. Most questions about a change come back to
-that aim.
+that aim. Taking part in the project means following its
+[code of conduct](https://github.com/jsquared-labs/oxradon/blob/main/CODE_OF_CONDUCT.md).
 
 ## What oxradon promises
 
