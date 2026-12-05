@@ -10,7 +10,7 @@ name = "oxradon"
 description = "A fast, drop-in Rust port of radon, the Python code metrics tool"
 readme = "README.md"
 license = "MIT"
-license-files = ["LICENSE"]
+license-files = ["LICENSE", "LICENSE-radon"]
 # The Python that installs the wheel, not the Python oxradon analyzes.
 requires-python = ">=3.9"
 authors = [{ name = "J Squared Labs" }]

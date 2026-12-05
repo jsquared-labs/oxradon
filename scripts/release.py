@@ -3,7 +3,7 @@
 Usage: python3 scripts/release.py COMMAND [ARGS]
 
   route                      decide the destination from the GitHub environment (see ROUTES)
-  check-wheel WHEEL VERSION  the wheel holds only the binary, metadata and license, at VERSION
+  check-wheel WHEEL VERSION  the wheel holds only the binary, metadata and licenses, at VERSION
   smoke-record PLATFORM WHEEL INSTALLED OUT VERSION
                              after the tests passed on INSTALLED: write a record tying the
                              wheel's hash to the binary that was tested
@@ -110,7 +110,7 @@ def check_wheel(path, version):
     data = f"oxradon-{version}.data"
     info = f"oxradon-{version}.dist-info"
     allowed = {f"{data}/scripts/oxradon", f"{info}/METADATA", f"{info}/WHEEL", f"{info}/RECORD",
-               f"{info}/licenses/LICENSE"}
+               f"{info}/licenses/LICENSE", f"{info}/licenses/LICENSE-radon"}
     with zipfile.ZipFile(path) as z:
         names = set(z.namelist())
         extra = {n for n in names - allowed if not re.fullmatch(rf"{re.escape(info)}/sboms/[\w.-]+\.json", n)}

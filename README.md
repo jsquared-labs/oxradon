@@ -159,5 +159,7 @@ its contributors; oxradon is independent of them and not affiliated. Parsing use
 [Ruff](https://github.com/astral-sh/ruff)'s Python parser, and the tokenizer, `tomllib` and
 `fnmatch` are ported from CPython.
 
-oxradon is MIT licensed, as is radon (© 2012-2017 Michele Lacchia). Both notices are in
-[LICENSE](https://github.com/jsquared-labs/oxradon/blob/main/LICENSE).
+oxradon is MIT licensed, as is radon (© 2012-2017 Michele Lacchia). oxradon's notice is in
+[LICENSE](https://github.com/jsquared-labs/oxradon/blob/main/LICENSE) and radon's in
+[LICENSE-radon](https://github.com/jsquared-labs/oxradon/blob/main/LICENSE-radon); both ship with
+the crate and the wheels.

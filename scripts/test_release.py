@@ -27,6 +27,7 @@ def make_wheel(directory, platform, version=V, binary=b"bin", extra=None, meta_v
         z.writestr(f"{info}/WHEEL", "Wheel-Version: 1.0\n")
         z.writestr(f"{info}/RECORD", "")
         z.writestr(f"{info}/licenses/LICENSE", "MIT")
+        z.writestr(f"{info}/licenses/LICENSE-radon", "MIT")
         z.writestr(f"{info}/sboms/oxradon.cyclonedx.json", "{}")
         if extra:
             z.writestr(extra, "x")
