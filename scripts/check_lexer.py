@@ -21,7 +21,7 @@ first. For every file:
   is not compared in the random suite.)
 
 In addition, a deterministic suite compares `cc`, `hal` and `mi` (JSON plus
-terminal `cc`/`mi` and terminal `hal` continuation) on issue #1's
+terminal `cc`/`mi` and terminal `hal` continuation) on the
 continuation-EOF and interpolated-string conversion families, controls,
 displacement probes and kept-open expected differences. Every required family
 must record a non-zero number of checks.
@@ -319,7 +319,7 @@ def compare_expected_diff(results, expected_radon, expected_oxradon):
 
 
 def deterministic_cases():
-    """Issue #1 deterministic suite: (family, name, bytes, mode, extra)."""
+    """The fixed cases: (family, name, bytes, mode, extra)."""
     big = "1" * 4301
     bomb = "(" * 200_000 + "1" + ")" * 200_000
     cases = []
@@ -350,7 +350,7 @@ def deterministic_cases():
     add("conv_reported", "tstr_conv_0b2", 't"""{x!z\n0b2\n}"""\n')
     add("conv_reported", "fstr_conv_kelvin", 'f"""{x!\u212a\n0b2\n}"""\n')
 
-    # 3. Also wrong on 0.1.0, fixed by this change
+    # 3. Further conversion diagnostics that 0.1.0 got wrong
     add("conv_fixed", "nonname_int", 'f"""{x!1\n0b2\n}"""\n')
     add("conv_fixed", "missing_colon", 'f"""{x!:\n0b2\n}"""\n')
     add("conv_fixed", "missing_rbrace", 'f"""{x!}\n0b2\n}"""\n')
@@ -609,7 +609,7 @@ def main():
     warnings.simplefilter("ignore")
     cases = [rng.choice(GENERATORS)(rng) for _ in range(count)]
     # Add dedicated spaces-only indentation and continuation-EOF texts without
-    # disturbing the original generator stream for seeds 1, 2, 3, 5.
+    # disturbing the original generator stream: a seed still gives the texts it gave.
     extra_count = max(count // 10, 200)
     cases += [extra_rng.choice(EXTRA_GENERATORS)(extra_rng) for _ in range(extra_count)]
     if recording:
