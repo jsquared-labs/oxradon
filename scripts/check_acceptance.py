@@ -141,6 +141,35 @@ def lexer_edges():
     ]
 
 
+def constant_names():
+    """Non-ASCII names whose NFKC normalization is `None`, `True` or `False`
+    (`_PyPegen_new_identifier`), which CPython rejects with ValueError, plus
+    accepted controls."""
+    none = "\uff2e\uff4f\uff4e\uff45"
+    true = "\uff34\uff52\uff55\uff45"
+    false = "\uff26\uff41\uff4c\uff53\uff45"
+    return [
+        f"{none}\n",
+        f"x = 1 if {true} else 2\n",
+        f"x.{false}\n",
+        f"class C:\n    {none}: int\n",
+        f"match x:\n    case {none}: pass\n",
+        f"def f({none}): pass\n",
+        f"global {none}\n",
+        f"x = 1 +\\\n{none}\n",
+        f'f"{{x!r:{{{none}}}}}"\n',
+        f'f"{{x:{{y}}{{{{}}}}}}"\n{none}\n',
+        f'f"{{x!{none}}}"\n',
+        "Fal\u017fe\n",
+        "\u2115one\n",
+        "\u1d40rue\n",
+        f"{none}_ = 1\n",
+        f'# {none}\nx = "{none}"\n',
+        f'f"{{x:{{y}}{{{{{none}}}}}}}"\n',
+        "\uff49\uff46 = 1\n",
+    ]
+
+
 def accepted(source):
     """Whether `ast.parse` accepts the source. Any exception counts as a
     rejection (SyntaxError, ValueError, RecursionError...): radon reports it."""
@@ -166,7 +195,7 @@ def main():
         usage(__doc__)
     warnings.simplefilter("ignore")  # ast.parse warns about the snippets' escapes
     rs = sys.argv[1]
-    snippets = harvest() + tokenizer_limits() + lexer_edges()
+    snippets = harvest() + tokenizer_limits() + lexer_edges() + constant_names()
     with tempfile.TemporaryDirectory() as tmp:
         paths = {}
         for i, src in enumerate(snippets):

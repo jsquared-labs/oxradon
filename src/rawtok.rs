@@ -415,6 +415,24 @@ pub(crate) struct LexError {
     /// t-string (`INSIDE_FSTRING`): `syntax::parse` may then hand Ruff the
     /// repaired prefix. `None` otherwise.
     pub(crate) repairs: Option<Repairs>,
+    /// The first valid non-ASCII `NAME` lexed before the failure whose NFKC
+    /// normalization is `None`, `True` or `False`
+    /// (`_PyPegen_new_identifier`, `Parser/pegen.c`).
+    pub(crate) constant_name: Option<Box<ConstantName>>,
+}
+
+/// A non-ASCII `NAME` that NFKC-normalizes to `None`, `True` or `False`,
+/// lexed before a [`LexError`].
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ConstantName {
+    /// `None`, `True` or `False`.
+    pub(crate) name: &'static str,
+    /// Byte offset of the name.
+    pub(crate) at: usize,
+    /// The repairs for `0..fail_start` when [`LexError::repairs`] is `None`,
+    /// so `syntax::parse` can read the repaired prefix for a parser error
+    /// before the name.
+    pub(crate) prefix_repairs: Option<Repairs>,
 }
 
 /// How the lexer reports an error.
@@ -436,6 +454,9 @@ struct Strict {
     repairs: Repairs,
     /// Tabs of the indentation run being read, until it is known to count.
     run_tabs: Vec<usize>,
+    /// First valid non-ASCII `NAME` whose NFKC normalization is `None`, `True`
+    /// or `False`, with its byte offset (`_PyPegen_new_identifier`).
+    constant_name: Option<(&'static str, usize)>,
     error: Option<LexError>,
 }
 
@@ -445,6 +466,7 @@ impl Strict {
             indents: vec![(0, 0)],
             repairs: Repairs::default(),
             run_tabs: Vec::new(),
+            constant_name: None,
             error: None,
         }
     }
@@ -632,8 +654,22 @@ impl<'a> Lexer<'a> {
         let fail_start = fail_start.min(self.bytes.len());
         let err_line = line(offset);
         if let Some(strict) = &mut self.strict {
+            debug_assert!(
+                strict.constant_name.is_none_or(|(_, at)| at < fail_start),
+                "constant name at {:?} not before fail_start {fail_start}",
+                strict.constant_name
+            );
             let repairs =
                 (fstring.is_some() && !policy).then(|| std::mem::take(&mut strict.repairs));
+            let constant_name = strict.constant_name.map(|(name, at)| {
+                Box::new(ConstantName {
+                    name,
+                    at,
+                    prefix_repairs: repairs
+                        .is_none()
+                        .then(|| std::mem::take(&mut strict.repairs)),
+                })
+            });
             strict.error = Some(LexError {
                 message: message.to_string(),
                 line: err_line,
@@ -641,6 +677,7 @@ impl<'a> Lexer<'a> {
                 yields_before,
                 fail_start,
                 repairs,
+                constant_name,
             });
         }
         Err(Failed)
@@ -1002,15 +1039,23 @@ impl<'a> Lexer<'a> {
     }
 
     /// `verify_identifier`, for the name that starts at `start` and has a
-    /// non-ASCII character.
+    /// non-ASCII character. Also records the first valid non-ASCII `NAME` that
+    /// NFKC-normalizes to `None`, `True` or `False`
+    /// (`_PyPegen_new_identifier`, `Parser/pegen.c`).
     fn verify_identifier(&mut self, start: usize) -> Lexed<()> {
         let end = self.state.cur.min(self.bytes.len());
         let name = std::str::from_utf8(&self.bytes[start..end])
             .expect("a name is whole characters of a str");
-        match identifier_error(name) {
-            None => Ok(()),
-            Some(message) => self.fail(start, format_args!("{message}")),
+        if let Some(message) = identifier_error(name) {
+            return self.fail(start, format_args!("{message}"));
         }
+        if let Some(strict) = &mut self.strict
+            && strict.constant_name.is_none()
+            && let Some(constant) = crate::syntax::constant_name(name)
+        {
+            strict.constant_name = Some((constant, start));
+        }
+        Ok(())
     }
 
     /// An identifier, or a string with a prefix (`b`, `r`, `u`, `f`, `t` in any

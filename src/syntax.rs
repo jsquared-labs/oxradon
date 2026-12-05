@@ -6,8 +6,10 @@
 //!   as "unsupported syntax" for a target version;
 //! - it skips a leading BOM and tolerates NUL bytes;
 //! - it does not run the checks CPython makes while building the AST: the
-//!   `__future__` features of a module's leading imports, and how deeply
-//!   f-/t-string fields nest through format specs;
+//!   `__future__` features of a module's leading imports, how deeply
+//!   f-/t-string fields nest through format specs, and rejecting a non-ASCII
+//!   `NAME` that NFKC-normalizes to `None`, `True` or `False`
+//!   (`_PyPegen_new_identifier`);
 //! - its lexer reads two things differently from CPython's: `{{` in a format
 //!   spec after a nested field, which CPython reads as text and Ruff as the
 //!   start of another field, and tabs in indentation, which CPython measures
@@ -28,7 +30,8 @@ use ruff_python_ast::helpers::body_without_leading_docstring;
 use ruff_python_ast::token::{Token, TokenKind, Tokens};
 use ruff_python_ast::visitor::{self, Visitor};
 use ruff_python_ast::{
-    Expr, InterpolatedStringElement, InterpolatedStringElements, ModModule, PythonVersion, Stmt,
+    Expr, InterpolatedStringElement, InterpolatedStringElements, Mod, ModModule, PythonVersion,
+    Stmt,
 };
 use ruff_python_parser::{
     InterpolatedStringErrorType, LexicalErrorType, Mode, ParseError, ParseErrorType, ParseOptions,
@@ -62,11 +65,12 @@ const FUTURE_FEATURES: [&str; 10] = [
 /// Parse `text` like CPython 3.14's `ast.parse`.
 ///
 /// # Errors
-/// The syntax error, laid out as CPython's `msg (<unknown>, line N)`. The
-/// message and line are CPython's for a leading BOM, a NUL, an error its lexer
-/// reports ([`rawtok::prepass`], which adds one refusal of oxradon's own), an
-/// f-/t-string conversion error and the ported checks; any other error has
-/// Ruff's.
+/// The syntax error, laid out as CPython's `msg (<unknown>, line N)`, or a
+/// plain `ValueError` message (for a NUL byte or a non-ASCII constant name).
+/// The message and line are CPython's for a leading BOM, a NUL, an error its
+/// lexer reports ([`rawtok::prepass`], which adds one refusal of oxradon's
+/// own), an f-/t-string conversion error and the ported checks; any other
+/// error has Ruff's.
 pub(crate) fn parse(text: &str, src: &Source<'_>) -> Result<Parsed<ModModule>, Error> {
     if text.starts_with('\u{feff}') {
         return Err(syntax_error("invalid non-printable character U+FEFF", 1));
@@ -85,27 +89,34 @@ pub(crate) fn parse(text: &str, src: &Source<'_>) -> Result<Parsed<ModModule>, E
     let repairs = if lexed {
         match rawtok::prepass(text) {
             Ok(repairs) => Some(repairs),
-            Err(lexical) => return Err(resolve_lexical_error(text, src, &lexical)),
+            Err(lexical) => {
+                // Ruff has not read the text: where a constant name could win,
+                // read the repaired prefix for a parser error before it.
+                let limit = lexical
+                    .constant_name
+                    .as_ref()
+                    .and_then(|_| prefix_parser_limit(text, &lexical));
+                return Err(resolve_lexical_error(text, src, &lexical, limit));
+            }
         }
     } else {
         None
     };
     let repaired = repairs.filter(|r| !r.is_empty()).map(|r| r.apply(text));
-    let (message, line, rival) =
-        match parse_and_check(repaired.as_deref().unwrap_or(text), text, src) {
-            Ok(parsed) => {
-                // CPython's lexer must accept whatever is accepted here. On the
-                // texts it read above it already has; a debug build runs it on
-                // the others too.
-                debug_assert!(
-                    lexed || rawtok::prepass(text).is_ok(),
-                    "accepted, but CPython's lexer fails: {:?}",
-                    rawtok::prepass(text).err()
-                );
-                return Ok(parsed);
-            }
-            Err(error) => error,
-        };
+    let failure = match parse_and_check(repaired.as_deref().unwrap_or(text), text, src) {
+        Ok(parsed) => {
+            // CPython's lexer must accept whatever is accepted here. On the
+            // texts it read above it already has; a debug build runs it on
+            // the others too.
+            debug_assert!(
+                lexed || rawtok::prepass(text).is_ok(),
+                "accepted, but CPython's lexer fails: {:?}",
+                rawtok::prepass(text).err()
+            );
+            return Ok(parsed);
+        }
+        Err(error) => error,
+    };
     // The text is an error. If CPython's lexer rejects it too, the error to
     // report is usually that lexer's, in CPython's words. (It has already
     // accepted a text it read above.) The exception approximates CPython's
@@ -116,17 +127,37 @@ pub(crate) fn parse(text: &str, src: &Source<'_>) -> Result<Parsed<ModModule>, E
     // places on the line a continuation starts on rather than ends on) cannot.
     if !lexed
         && let Err(lexical) = rawtok::prepass(text)
-        && lexical.yields_before.is_none_or(|first| match rival {
-            Rival::Lexer => true,
-            Rival::Parser => line >= first,
-            // CPython's parser asked its lexer for the token here: the
-            // lexer's error is the file's only if it failed by then.
-            Rival::ParserUntil(at) => lexical.fail_start <= at,
-        })
+        && lexical
+            .yields_before
+            .is_none_or(|first| match failure.rival {
+                Rival::Lexer => true,
+                Rival::Parser => failure.line >= first,
+                // CPython's parser asked its lexer for the token here: the
+                // lexer's error is the file's only if it failed by then.
+                Rival::ParserUntil(at) => lexical.fail_start <= at,
+            })
     {
-        return Err(resolve_lexical_error(text, src, &lexical));
+        return Err(resolve_lexical_error(
+            text,
+            src,
+            &lexical,
+            failure.name_limit,
+        ));
     }
-    Err(syntax_error(message, line))
+    Err(failure.error)
+}
+
+/// Outcome of [`parse_and_check`] when it rejects a file.
+struct ParseFailure {
+    /// The error to report if Ruff's error stands (no strict-lexer override).
+    error: Error,
+    /// Line of Ruff's error, for `LexError::yields_before`.
+    line: u32,
+    /// How Ruff's error competes with a strict-lexer failure.
+    rival: Rival,
+    /// How far CPython's parser gets before Ruff's first error stops it
+    /// ([`parser_limit`]): a constant name after it is never built.
+    name_limit: Option<TextSize>,
 }
 
 /// How Ruff's first error competes with a strict-lexer failure to be the
@@ -174,21 +205,93 @@ fn may_stand_in_for_parser(error: &ParseErrorType) -> bool {
     }
 }
 
-/// Turn a strict-lexer failure into its reported syntax error, checking the
-/// repaired prefix for an earlier interpolated-string conversion diagnostic
-/// when the failure occurred inside an active f-/t-string.
-fn resolve_lexical_error(text: &str, src: &Source<'_>, lexical: &rawtok::LexError) -> Error {
+/// Turn a strict-lexer failure into its reported error: an earlier
+/// interpolated-string conversion diagnostic or non-ASCII constant-name
+/// `ValueError` (`_PyPegen_new_identifier`, `Parser/pegen.c`) wins when
+/// CPython's parser reaches it before the lexer fails. `parser_limit` is how
+/// far the parser gets before a parser error stops it ([`parser_limit`]): a
+/// constant name after that is never built, and the lexer's error stands, as
+/// CPython reports a lexer error later in the file over its parser's.
+fn resolve_lexical_error(
+    text: &str,
+    src: &Source<'_>,
+    lexical: &rawtok::LexError,
+    parser_limit: Option<TextSize>,
+) -> Error {
+    let reached = lexical
+        .constant_name
+        .as_deref()
+        .filter(|c| parser_limit.is_none_or(|limit| c.at <= limit.to_usize()));
     if let Some(repairs) = &lexical.repairs
-        && let Some(conversion) = conversion_in_prefix(text, src, lexical.fail_start, repairs)
+        && let Some((conversion, conv_limit)) =
+            conversion_in_prefix(text, src, lexical.fail_start, repairs)
     {
+        if let Some(constant) = reached
+            && constant.at <= conv_limit
+        {
+            return constant_name_error(constant.name);
+        }
         return conversion;
+    }
+    if let Some(constant) = reached {
+        return constant_name_error(constant.name);
     }
     syntax_error(&lexical.message, lexical.line)
 }
 
+/// How far CPython's parser gets before Ruff's first error stops it: the
+/// offset through which a non-ASCII constant name is still built
+/// ([`first_constant_name`]). `None` when Ruff finds no error, or its first
+/// error is one CPython's lexer reports, which the parser reads up to.
+fn parser_limit(parsed: &Parsed<Mod>, text: &str) -> Option<TextSize> {
+    if let Some(e) = parsed.errors().first() {
+        if let Some((_, conv_kind)) = conversion_error_kind(&e.error) {
+            return Some(conversion_constant_limit(conv_kind, e.location));
+        }
+        // CPython's parser asks for an `INDENT` and is given the token Ruff's
+        // error is on (`if x:\nＮｏｎｅ`): it builds no name there.
+        if missing_block(e) {
+            let before = e.location.start().checked_sub(TextSize::from(1));
+            return Some(before.unwrap_or_default());
+        }
+        let parser =
+            demanded_token(e, parsed.tokens(), text).is_some() || may_stand_in_for_parser(&e.error);
+        return parser.then(|| e.location.start());
+    }
+    parsed
+        .unsupported_syntax_errors()
+        .first()
+        .map(|e| e.range.start())
+}
+
+/// [`parser_limit`] for a text Ruff has not read, from the repaired prefix up
+/// to the strict lexer's failure: every byte of it the strict lexer accepted,
+/// with the repairs it recorded there. Cutting the text off makes only errors
+/// at the prefix's end (past the constant name) and lexer errors (a bracket
+/// left open), neither of which limits the name.
+fn prefix_parser_limit(text: &str, lexical: &rawtok::LexError) -> Option<TextSize> {
+    let prefix = &text[..lexical.fail_start];
+    let prefix_repairs = lexical
+        .constant_name
+        .as_ref()
+        .and_then(|c| c.prefix_repairs.as_ref());
+    let repairs = lexical.repairs.as_ref().or(prefix_repairs);
+    parser_limit(&parse_prefix(prefix, repairs), prefix)
+}
+
+/// Ruff's parse of a prefix the strict lexer accepted, with the repairs it
+/// recorded there.
+fn parse_prefix(prefix: &str, repairs: Option<&rawtok::Repairs>) -> Parsed<Mod> {
+    let repaired = repairs.filter(|r| !r.is_empty()).map(|r| r.apply(prefix));
+    let options = ParseOptions::from(Mode::Module).with_target_version(PYTHON_VERSION);
+    ruff_python_parser::parse_unchecked(repaired.as_deref().unwrap_or(prefix), options)
+}
+
 /// Check the repaired prefix `0..fail_start` for a CPython interpolated-string
 /// conversion diagnostic that CPython's parser raises before reaching the
-/// lexer failure (`_PyPegen_check_fstring_conversion`).
+/// lexer failure (`_PyPegen_check_fstring_conversion`). Returns the error and
+/// the byte offset through which a non-ASCII constant name precedes (or is)
+/// the conversion token.
 ///
 /// Safety on guarded inputs: `rawtok::prepass` accepted every byte in
 /// `0..fail_start` and recorded every `{{` and used-tab repair within it;
@@ -198,12 +301,8 @@ fn conversion_in_prefix(
     src: &Source<'_>,
     fail_start: usize,
     repairs: &rawtok::Repairs,
-) -> Option<Error> {
-    let prefix = &text[..fail_start];
-    let repaired = (!repairs.is_empty()).then(|| repairs.apply(prefix));
-    let source = repaired.as_deref().unwrap_or(prefix);
-    let options = ParseOptions::from(Mode::Module).with_target_version(PYTHON_VERSION);
-    let parsed = ruff_python_parser::parse_unchecked(source, options);
+) -> Option<(Error, usize)> {
+    let parsed = parse_prefix(&text[..fail_start], Some(repairs));
 
     // Guard 1: the earliest syntax error must be a Ruff parser conversion
     // error.
@@ -255,7 +354,19 @@ fn conversion_in_prefix(
     }
 
     let (message, line) = format_conversion_error(string_kind, conv_kind, loc, tokens, text, src);
-    Some(syntax_error(message, line))
+    let limit = conversion_constant_limit(conv_kind, loc).to_usize();
+    Some((syntax_error(message, line), limit))
+}
+
+/// Byte offset through which a non-ASCII constant name precedes (or is) a
+/// conversion diagnostic: for `ConversionFlagNotImmediatelyAfterExclamation`,
+/// the conversion's `Identifier` starts at `loc.end()`; for
+/// `InvalidConversionFlag`, it starts at `loc.start()`.
+fn conversion_constant_limit(conv_kind: &InterpolatedStringErrorType, loc: TextRange) -> TextSize {
+    match conv_kind {
+        InterpolatedStringErrorType::ConversionFlagNotImmediatelyAfterExclamation => loc.end(),
+        _ => loc.start(),
+    }
 }
 
 /// Extract the string prefix and conversion error subtype when `error` is a
@@ -379,13 +490,74 @@ fn normalize_identifier(raw: &str) -> Cow<'_, str> {
     Cow::Borrowed(raw)
 }
 
+/// `_PyPegen_new_identifier` (`Parser/pegen.c`): a non-ASCII `NAME` token
+/// whose NFKC normalization is `None`, `True` or `False` raises `ValueError`
+/// when CPython builds the identifier node.
+pub(crate) fn constant_name(raw: &str) -> Option<&'static str> {
+    // NFKC maps each character to one or more, and no ASCII letter is a
+    // composition, so a name of more than five characters cannot normalize to
+    // these. This spares the parse in `normalize_identifier` for almost every
+    // non-ASCII name.
+    if raw.is_ascii() || raw.chars().nth(5).is_some() {
+        return None;
+    }
+    match normalize_identifier(raw).as_ref() {
+        "None" => Some("None"),
+        "True" => Some("True"),
+        "False" => Some("False"),
+        _ => None,
+    }
+}
+
+/// Format CPython's `ValueError` for a non-ASCII constant name
+/// (`_PyPegen_new_identifier`, `Parser/pegen.c`), with no line suffix.
+fn constant_name_error(name: &str) -> Error {
+    Error::new(format!(
+        "identifier field can't represent '{name}' constant"
+    ))
+}
+
+/// The first non-ASCII `Identifier` token starting at or before `limit` whose
+/// NFKC normalization is `None`, `True` or `False` (`_PyPegen_new_identifier`,
+/// `Parser/pegen.c`).
+///
+/// shortcut: checks only tokens at or before Ruff's error start offset, so a
+/// constant name after a parser error on the same line (`a b Ｎｏｎｅ`) keeps
+/// Ruff's error where CPython's second parser pass sometimes builds the name
+/// and raises `ValueError`; and a name Ruff's error is on is reported where
+/// CPython's parser sometimes rejects the statement without building it
+/// (`import a Ｎｏｎｅ`). Which one CPython does depends on its `invalid_*`
+/// rules. Both are errors either way. Revisit when parser/lexer error
+/// ordering is ported (see `LexError::yields_before`).
+fn first_constant_name(text: &str, tokens: &Tokens, limit: TextSize) -> Option<&'static str> {
+    if text.is_ascii() {
+        return None;
+    }
+    for token in tokens {
+        if token.start() > limit {
+            break;
+        }
+        if token.kind() == TokenKind::Identifier
+            && let Some(name) = constant_name(&text[token.range()])
+        {
+            return Some(name);
+        }
+    }
+    None
+}
+
+/// Ruff's error for a compound statement with no indented block.
+fn missing_block(e: &ParseError) -> bool {
+    matches!(&e.error, ParseErrorType::OtherError(msg) if msg.starts_with("Expected an indented block"))
+}
+
 /// Where CPython's parser asked for its next token, when Ruff places
 /// `"Expected an indented block..."` on the compound header's `Newline`
 /// because the next token was a zero-length `Dedent` or `EndOfFile`
 /// (`parser/statement.rs`): the start of the next token that is not trivia,
 /// or the end of the text. `None` for any other error.
 fn demanded_token(e: &ParseError, tokens: &Tokens, text: &str) -> Option<usize> {
-    if !matches!(&e.error, ParseErrorType::OtherError(msg) if msg.starts_with("Expected an indented block"))
+    if !missing_block(e)
         || token_at(tokens, e.location.start()).is_none_or(|t| t.kind() != TokenKind::Newline)
     {
         return None;
@@ -409,15 +581,26 @@ fn demanded_token(e: &ParseError, tokens: &Tokens, text: &str) -> Option<usize> 
 /// checks read `text`. Positions are the same in both.
 ///
 /// # Errors
-/// The first error's message, its line, and how it competes with a
-/// strict-lexer failure.
+/// The first error, its line, and how it competes with a strict-lexer failure.
 fn parse_and_check(
     source: &str,
     text: &str,
     src: &Source<'_>,
-) -> Result<Parsed<ModModule>, (String, u32, Rival)> {
+) -> Result<Parsed<ModModule>, ParseFailure> {
     let options = ParseOptions::from(Mode::Module).with_target_version(PYTHON_VERSION);
     let parsed = ruff_python_parser::parse_unchecked(source, options);
+    // A constant name the parser reaches before its error is the file's error.
+    let name_limit = parser_limit(&parsed, text);
+    let reject = |message: String, line: u32, rival: Rival| {
+        let constant =
+            name_limit.and_then(|limit| first_constant_name(text, parsed.tokens(), limit));
+        Err(ParseFailure {
+            error: constant.map_or_else(|| syntax_error(message, line), constant_name_error),
+            line,
+            rival,
+            name_limit,
+        })
+    };
     if let Some(e) = parsed.errors().first() {
         if let Some((string_kind, conv_kind)) = conversion_error_kind(&e.error) {
             let (message, line) = format_conversion_error(
@@ -428,17 +611,17 @@ fn parse_and_check(
                 text,
                 src,
             );
-            return Err((message, line, Rival::Parser));
+            return reject(message, line, Rival::Parser);
         }
         let rival = match demanded_token(e, parsed.tokens(), text) {
             Some(at) => Rival::ParserUntil(at),
             None if may_stand_in_for_parser(&e.error) => Rival::Parser,
             None => Rival::Lexer,
         };
-        return Err((e.error.to_string(), src.line(e.location.start()), rival));
+        return reject(e.error.to_string(), src.line(e.location.start()), rival);
     }
     if let Some(e) = parsed.unsupported_syntax_errors().first() {
-        return Err((e.to_string(), src.line(e.range.start()), Rival::Parser));
+        return reject(e.to_string(), src.line(e.range.start()), Rival::Parser);
     }
     let parsed = parsed
         .try_into_module()
@@ -453,17 +636,43 @@ fn parse_and_check(
     } else {
         Ok(())
     };
-    token_checks
-        .and_then(|()| check_future_imports(parsed.syntax()))
+    let checked = token_checks
+        .and_then(|()| Ok(check_future_imports(parsed.syntax())?))
         .and_then(|()| {
             if scan.has_templates {
-                FieldDepthCheck::run(&parsed)
+                Ok(FieldDepthCheck::run(&parsed)?)
             } else {
                 Ok(())
             }
-        })
-        .map_err(|(message, at)| (message, src.line(at), Rival::Parser))?;
+        });
+    if let Err(err) = checked {
+        let (error, at) = match err {
+            CheckError::Syntax(message, at) => (syntax_error(message, src.line(at)), at),
+            CheckError::Plain(error, at) => (error, at),
+        };
+        return Err(ParseFailure {
+            error,
+            line: src.line(at),
+            rival: Rival::Parser,
+            name_limit: None,
+        });
+    }
     Ok(parsed)
+}
+
+/// Failure from [`check_tokens`]: a syntax error (reported with a line suffix)
+/// or a non-syntax `ValueError` (reported verbatim, with its offset for error
+/// ordering).
+enum CheckError {
+    Syntax(String, TextSize),
+    Plain(Error, TextSize),
+}
+
+/// The syntax-error checks report `(message, offset)`.
+impl From<(String, TextSize)> for CheckError {
+    fn from((message, at): (String, TextSize)) -> Self {
+        Self::Syntax(message, at)
+    }
 }
 
 /// What one pass over the tokens rules out, so that the exact checks run only
@@ -557,7 +766,7 @@ impl TokenScan {
 ///
 /// [`TokenScan`] decides whether this runs at all, so a check added here
 /// needs its counterpart there.
-fn check_tokens(text: &str, tokens: &Tokens) -> Result<(), (String, TextSize)> {
+fn check_tokens(text: &str, tokens: &Tokens) -> Result<(), CheckError> {
     let mut level = 0; // `tok->level`: open brackets, f-string fields included
     let mut indent = 0; // `tok->indent`
     let mut modes = 1; // the mode stack: regular mode, plus each open f-/t-string
@@ -565,7 +774,7 @@ fn check_tokens(text: &str, tokens: &Tokens) -> Result<(), (String, TextSize)> {
     // have none.
     let ascii = text.is_ascii();
     for token in tokens {
-        let too_deep = |what: &str| Err((format!("too many {what}"), token.start()));
+        let too_deep = |what: &str| Err((format!("too many {what}"), token.start()).into());
         match token.kind() {
             TokenKind::Lpar | TokenKind::Lsqb | TokenKind::Lbrace => {
                 if level >= MAX_LEVEL {
@@ -600,17 +809,24 @@ fn check_tokens(text: &str, tokens: &Tokens) -> Result<(), (String, TextSize)> {
     Ok(())
 }
 
-/// CPython's `verify_identifier`: a name must be an identifier by the
-/// Unicode 16.0 tables. Ruff's tables are newer, so it also lexes names with
-/// characters assigned since, which CPython 3.14 still sees as unassigned
-/// (and so as not printable, which decides the message).
-fn check_identifier(name: &str, at: TextSize) -> Result<(), (String, TextSize)> {
+/// CPython's `verify_identifier` (Unicode 16.0 character check) and
+/// `_PyPegen_new_identifier` (`Parser/pegen.c`: reject non-ASCII names that
+/// NFKC-normalize to `None`, `True` or `False`). Ruff's tables are newer, so
+/// it also lexes names with characters assigned since Unicode 16.0, which
+/// CPython 3.14 still sees as unassigned.
+fn check_identifier(name: &str, at: TextSize) -> Result<(), CheckError> {
     // Most names in a file with a non-ASCII character are still ASCII, and
     // those Ruff has checked.
     if name.is_ascii() {
         return Ok(());
     }
-    identifier_error(name).map_or(Ok(()), |message| Err((message, at)))
+    if let Some(message) = identifier_error(name) {
+        return Err(CheckError::Syntax(message, at));
+    }
+    if let Some(constant) = constant_name(name) {
+        return Err(CheckError::Plain(constant_name_error(constant), at));
+    }
+    Ok(())
 }
 
 /// CPython converts each decimal integer literal while parsing, and the
@@ -726,11 +942,32 @@ impl<'a> Visitor<'a> for FieldDepthCheck {
 
 #[cfg(test)]
 mod tests {
-    use super::{Error, parse};
+    use super::{Error, constant_name, parse};
     use crate::source::Source;
 
     fn accepts(text: &str) -> bool {
         parse(text, &Source::new(text)).is_ok()
+    }
+
+    /// `None` in fullwidth letters, which NFKC-normalizes to `None`.
+    const FULLWIDTH_NONE: &str = "\u{ff2e}\u{ff4f}\u{ff4e}\u{ff45}";
+
+    /// Five characters is the most a constant name can have; one more, and
+    /// the name is not looked at.
+    #[test]
+    fn constant_name_length_bound() {
+        let false_ = "\u{ff26}\u{ff41}\u{ff4c}\u{ff53}\u{ff45}"; // fullwidth False
+        assert_eq!(constant_name(false_), Some("False"));
+        assert_eq!(constant_name(&format!("{false_}_")), None);
+        assert_eq!(constant_name("\u{2115}one"), Some("None"));
+        assert_eq!(constant_name("None"), None);
+    }
+
+    /// The error `parse` reports for `text`, which it must reject.
+    fn error_message(text: &str) -> String {
+        parse(text, &Source::new(text))
+            .expect_err("an error")
+            .into_message()
     }
 
     /// `{{` in a format spec after a nested field is text to CPython, and
@@ -1380,6 +1617,7 @@ mod tests {
                 "x{} = 1\n",
                 char::from_u32(0x1_e6c0).expect("a scalar value")
             ),
+            "\u{ff2e}\u{ff4f}\u{ff4e}\u{ff45}\n".to_owned(),
             "caf\u{e9} = 1\n".to_owned(),
         ];
         for n in [199, 200, 201, 202] {
@@ -1466,5 +1704,229 @@ mod tests {
         // Each f-string counts on its own.
         assert!(accepts("f'{x:{f\"{y:{z:{w}}}\"}}'\n"));
         assert!(!accepts("f'{f\"{x:{y:{z:{w}}}}\"}'\n"));
+    }
+
+    /// `_PyPegen_new_identifier` (`Parser/pegen.c`): a non-ASCII `NAME` whose
+    /// NFKC normalization is `None`, `True` or `False` raises `ValueError`
+    /// with no line suffix, including in f-/t-string conversions.
+    #[test]
+    fn non_ascii_constant_names_are_rejected() {
+        let n = FULLWIDTH_NONE;
+        let t = "\u{ff34}\u{ff52}\u{ff55}\u{ff45}"; // fullwidth True
+        let f = "\u{ff26}\u{ff41}\u{ff4c}\u{ff53}\u{ff45}"; // fullwidth False
+        let ident_none = "identifier field can't represent 'None' constant";
+        let ident_true = "identifier field can't represent 'True' constant";
+        let ident_false = "identifier field can't represent 'False' constant";
+
+        // Files with no other error, on both routes (the `{{` one through
+        // the prepass).
+        for src in [
+            format!("{n}\n"),
+            format!("class C:\n    {n}: int\n"),
+            format!("match x:\n    case {n}: pass\n"),
+            format!("def f({n}): pass\n"),
+            format!("global {n}\n"),
+            format!("x = 1 +\\\n{n}\n"),
+            format!("f\"{{x!r:{{{n}}}}}\"\n"),
+            format!("f\"{{x:{{y}}{{{{}}}}}}\"\n{n}\n"),
+            "\u{2115}one\n".to_owned(),
+        ] {
+            assert_eq!(error_message(&src), ident_none, "{src:?}");
+        }
+        assert_eq!(error_message(&format!("x = 1 if {t} else 2\n")), ident_true);
+        assert_eq!(error_message("\u{1d40}rue\n"), ident_true);
+        assert_eq!(error_message(&format!("x.{f}\n")), ident_false);
+        assert_eq!(error_message("Fal\u{017f}e\n"), ident_false);
+
+        // The conversion's own name (with and without space, with and
+        // without a later f-string lexer error), plus control where `!z`
+        // precedes the constant name.
+        for src in [
+            format!("f\"{{x!{n}}}\"\n"),
+            format!("t\"{{x!{n}}}\"\n"),
+            format!("f\"{{x! {n}}}\"\n"),
+            format!("f\"\"\"{{x!{n}\n0b2\n}}\"\"\"\n"),
+            format!("f\"\"\"{{x! {n}\n0b2\n}}\"\"\"\n"),
+            format!("f\"\"\"{{{n}!z\n0b2\n}}\"\"\"\n"),
+        ] {
+            assert_eq!(error_message(&src), ident_none, "{src:?}");
+        }
+        assert_eq!(
+            error_message(&format!("f\"\"\"{{x!z\n{n}\n0b2\n}}\"\"\"\n")),
+            "f-string: invalid conversion character 'z': expected 's', 'r', or 'a' (<unknown>, line 1)"
+        );
+
+        // Other spellings, comments, strings,
+        // literal format-spec text, and non-ASCII keywords stay accepted.
+        assert!(accepts(&format!("{n}_ = 1\n")));
+        assert!(accepts(&format!("# {n}\nx = \"{n}\"\n")));
+        assert!(accepts(&format!("f\"{{x:{{y}}{{{{{n}}}}}}}\"\n")));
+        assert!(accepts("\u{ff49}\u{ff46} = 1\n"));
+        assert_eq!(
+            error_message(&format!("x = \"\"\"\n{n}\n")),
+            "unterminated triple-quoted string literal (detected at line 2) (<unknown>, line 1)"
+        );
+    }
+
+    /// Ordering of a non-ASCII constant-name `ValueError` against parser
+    /// errors, lexer errors, tokenizer limits and future imports.
+    #[test]
+    fn non_ascii_constant_name_error_ordering() {
+        let n = FULLWIDTH_NONE;
+        let ident_none = "identifier field can't represent 'None' constant";
+
+        // A constant name before a parser error (including
+        // unsupported syntax and missing indented block).
+        for src in [
+            format!("{n} b\n"),
+            format!("{n}\na b\n"),
+            format!("{n}\nlazy import x\n"),
+            format!("def f():\n    if {n}:\nx = 1\n"),
+            format!("{n} = $\n"),
+        ] {
+            assert_eq!(error_message(&src), ident_none, "{src:?}");
+        }
+        assert!(
+            !error_message(&format!("lazy import x\n{n}\n")).starts_with("identifier field"),
+            "unsupported syntax on line 1 should stand"
+        );
+        assert_eq!(
+            error_message(&format!("def f():\n    if a:\n{n} = 1\n")),
+            "Expected an indented block after `if` statement (<unknown>, line 2)"
+        );
+
+        // Against strict-lexer errors, on both routes.
+        assert_eq!(error_message(&format!("{n}\n0b2\n")), ident_none);
+        assert_eq!(
+            error_message(&format!("if x:\n\tpass\n{n}\n0b2\n")),
+            ident_none
+        );
+        assert_eq!(
+            error_message(&format!("if x:\n\tpass\n0b2\n{n}\n")),
+            "invalid digit '2' in binary literal (<unknown>, line 3)"
+        );
+        assert_eq!(
+            error_message(&format!("x = 0b2 + {n}\n")),
+            "invalid digit '2' in binary literal (<unknown>, line 1)"
+        );
+
+        // The token check runs before `check_future_imports`.
+        assert_eq!(
+            error_message(&format!("from __future__ import nope\n{n}\n")),
+            ident_none
+        );
+        assert_eq!(
+            error_message(&format!("from __future__ import {n}\n")),
+            ident_none
+        );
+
+        // Token order against the bracket limit (balanced and
+        // unbalanced) and Unicode 16 identifier check.
+        let deep_open = "(".repeat(201);
+        let deep_close = ")".repeat(201);
+        assert_eq!(error_message(&format!("{n}\n{deep_open}\n")), ident_none);
+        assert_eq!(
+            error_message(&format!("{n}\nx = {deep_open}1{deep_close}\n")),
+            ident_none
+        );
+        assert_eq!(
+            error_message(&format!("x = {deep_open}1{deep_close}\n{n}\n")),
+            "too many nested parentheses (<unknown>, line 1)"
+        );
+        let new_letter = char::from_u32(0x1_e6c0).expect("a scalar value");
+        assert_eq!(
+            error_message(&format!("{n}\nx{new_letter} = 1\n")),
+            ident_none
+        );
+        assert_eq!(
+            error_message(&format!("x{new_letter} = 1\n{n}\n")),
+            "invalid non-printable character U+1E6C0 (<unknown>, line 1)"
+        );
+
+        // An unclosed bracket fails at EOF, after the constant name.
+        assert_eq!(error_message(&format!("x = (\n{n}\n")), ident_none);
+        assert_eq!(error_message(&format!("print({n} if\n")), ident_none);
+
+        // An earlier parser error keeps Ruff's line-1 error.
+        for src in [
+            format!("a b\n{n}\n"),
+            format!("a = 1 +\n{n}\n"),
+            format!("if a b:\n    {n}\n"),
+            format!("x = (1 2\n     {n})\n"),
+            format!("a b; {n}\n"),
+            format!("print(1 2, {n})\n"),
+            format!("a = 1 2 3 4 {n}\n"),
+            format!("for x in y z:\n    pass\n{n}\n"),
+            format!("x = $ {n}\n"),
+        ] {
+            let err = error_message(&src);
+            assert!(
+                !err.starts_with("identifier field") && err.ends_with("(<unknown>, line 1)"),
+                "{src:?} => {err}"
+            );
+        }
+    }
+
+    /// A parser error before a constant name stops CPython's parser before it
+    /// builds the name, so the error competes with the lexer's as before: a
+    /// lexer error later in the file is reported over the parser's.
+    #[test]
+    fn non_ascii_constant_name_after_parser_error() {
+        let n = FULLWIDTH_NONE;
+
+        // Both routes (the tab sends the second through the prepass), an
+        // unclosed bracket, and an unterminated string.
+        for (src, expected) in [
+            (
+                format!("a b\n{n}\n0b2\n"),
+                "invalid digit '2' in binary literal (<unknown>, line 3)",
+            ),
+            (
+                format!("if x:\n\tpass\na b\n{n}\n0b2\n"),
+                "invalid digit '2' in binary literal (<unknown>, line 5)",
+            ),
+            (
+                format!("def f(:\n    pass\n{n}\n0b2\n"),
+                "invalid digit '2' in binary literal (<unknown>, line 4)",
+            ),
+            (
+                format!("x = 1 +\n{n}\n\"abc\n"),
+                "unterminated string literal (detected at line 3) (<unknown>, line 3)",
+            ),
+            // CPython's parser wants an indented block, gets the name and
+            // builds nothing.
+            (
+                format!("if x:\n{n}\n0b2\n"),
+                "invalid digit '2' in binary literal (<unknown>, line 3)",
+            ),
+        ] {
+            assert_eq!(error_message(&src), expected, "{src:?}");
+        }
+        for src in [format!("if x:\n{n}\n"), format!("def f():\n{n}\n")] {
+            let err = error_message(&src);
+            assert!(
+                err.starts_with("Expected an indented block") && err.ends_with("line 2)"),
+                "{src:?} => {err}"
+            );
+        }
+
+        // Documented limits: CPython's second pass builds the name after
+        // `a b`, but not in the import, where Ruff's error is on the name.
+        let after_error = error_message(&format!("a b {n}\n"));
+        assert!(
+            !after_error.starts_with("identifier field")
+                && after_error.ends_with("(<unknown>, line 1)"),
+            "{after_error}"
+        );
+        assert_eq!(
+            error_message(&format!("import a {n}\n")),
+            "identifier field can't represent 'None' constant"
+        );
+        // CPython reports the line-1 syntax error; oxradon the unclosed
+        // bracket, as before this check (the "Error message wording" row).
+        assert_eq!(
+            error_message(&format!("def f(:\n    {n}\n")),
+            "'(' was never closed (<unknown>, line 1)"
+        );
     }
 }
