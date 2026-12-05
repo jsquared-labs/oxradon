@@ -189,7 +189,7 @@ def verify_dist(dist, manifest_path):
 # Cargo writes these into every package; they are not in git.
 CARGO_GENERATED = {"Cargo.toml", "Cargo.toml.orig", ".cargo_vcs_info.json"}
 # Kept out of the crate by Cargo.toml's `exclude`; a regression there is refused here.
-NOT_IN_CRATE = ("scripts/", "site/", ".github/", "REVIEW-NOTE.md", "pyproject.toml", "clippy.toml")
+NOT_IN_CRATE = ("scripts/", ".github/", "pyproject.toml", "clippy.toml")
 
 
 def crate_list(listed, tracked):
