@@ -159,7 +159,6 @@ pub(crate) fn prepass(text: &str) -> Result<Repairs, LexError> {
         // `tok_nextc` stops when a line's column reaches `INT_MAX`.
         lexer.fail_at(
             0,
-            0,
             format_args!("Parser column offset overflow - source line is too big"),
         )
     } else {
@@ -401,21 +400,21 @@ pub(crate) struct LexError {
     /// shortcut: an approximation, not a port. CPython decides by how far its
     /// parser got, keeps the parser's error for any lexer error inside an
     /// f-string, and for a status code compares the innermost open bracket's
-    /// line. Here Ruff's first error line stands in for the parser's progress,
-    /// so general mixed-error ordering remains open; conversion diagnostics
-    /// inside an interpolated string are resolved separately via a repaired
-    /// prefix up to [`Self::fail_start`].
+    /// line. Here Ruff's first error stands in for the parser's progress: by
+    /// its line, or for a missing block by where CPython's parser asked for
+    /// its next token (`syntax::parse`). Conversion diagnostics inside an
+    /// interpolated string are resolved separately, through the repaired
+    /// prefix up to [`Self::fail_start`]. Revisit when the general ordering
+    /// of parser and lexer errors is ported.
     pub(crate) yields_before: Option<u32>,
     /// Byte offset where the failing token or construct starts in the input
-    /// (or `bytes.len()` at EOF). Always a UTF-8 char boundary; every repair in
-    /// [`Self::repairs`] ends at or before this offset.
+    /// (or `bytes.len()` at EOF). Always a UTF-8 char boundary.
     pub(crate) fail_start: usize,
-    /// Whether the lexer was inside an active f-string or t-string
-    /// (`INSIDE_FSTRING`) when it failed.
-    pub(crate) inside_fstring: bool,
-    /// Repairs already recorded for `0..fail_start` when
-    /// `inside_fstring && !policy` (empty otherwise).
-    pub(crate) repairs: Repairs,
+    /// The repairs recorded for `0..fail_start`, each ending at or before it,
+    /// when this is CPython's verdict from inside an active f-string or
+    /// t-string (`INSIDE_FSTRING`): `syntax::parse` may then hand Ruff the
+    /// repaired prefix. `None` otherwise.
+    pub(crate) repairs: Option<Repairs>,
 }
 
 /// How the lexer reports an error.
@@ -624,8 +623,7 @@ impl<'a> Lexer<'a> {
         let bracket = (self.strict.as_ref())
             .and_then(|_| self.state.brackets.first())
             .map(|&(_, at)| at);
-        let inside_fstring = fstring.is_some();
-        let yields = signal == Signal::Status || (signal == Signal::Raised && inside_fstring);
+        let yields = signal == Signal::Status || (signal == Signal::Raised && fstring.is_some());
         // Where what the lexer failed in begins: the outermost open bracket or
         // f-string, if that is before the error.
         let begins = [Some(offset), fstring, bracket].into_iter().flatten().min();
@@ -634,18 +632,14 @@ impl<'a> Lexer<'a> {
         let fail_start = fail_start.min(self.bytes.len());
         let err_line = line(offset);
         if let Some(strict) = &mut self.strict {
-            let repairs = if inside_fstring && !policy {
-                std::mem::take(&mut strict.repairs)
-            } else {
-                Repairs::default()
-            };
+            let repairs =
+                (fstring.is_some() && !policy).then(|| std::mem::take(&mut strict.repairs));
             strict.error = Some(LexError {
                 message: message.to_string(),
                 line: err_line,
                 policy,
                 yields_before,
                 fail_start,
-                inside_fstring,
                 repairs,
             });
         }
@@ -658,14 +652,9 @@ impl<'a> Lexer<'a> {
     }
 
     /// Fail with CPython's `message`, on the line of the byte at `offset`,
-    /// with the failing construct starting at `fail_start`.
-    fn fail_at<T>(
-        &mut self,
-        offset: usize,
-        fail_start: usize,
-        message: fmt::Arguments,
-    ) -> Lexed<T> {
-        self.report(offset, fail_start, message, Signal::Raised)
+    /// where the failing construct starts.
+    fn fail_at<T>(&mut self, offset: usize, message: fmt::Arguments) -> Lexed<T> {
+        self.report(offset, offset, message, Signal::Raised)
     }
 
     /// Fail with CPython's `message` on the current line, with the failing
@@ -1180,11 +1169,7 @@ impl<'a> Lexer<'a> {
         let mode = *self.top();
         if self.inside_fstring() && mode.quote == quote && mode.quote_size == quote_size {
             let prefix = mode.prefix();
-            return self.fail_at(
-                start,
-                start,
-                format_args!("{prefix}-string: expecting '}}'"),
-            );
+            return self.fail_at(start, format_args!("{prefix}-string: expecting '}}'"));
         }
         let (triple, hint) = match (quote_size, has_escaped_quote) {
             (3, _) => ("triple-quoted ", ""),
@@ -1192,7 +1177,6 @@ impl<'a> Lexer<'a> {
             (_, false) => ("", ""),
         };
         self.fail_at(
-            start,
             start,
             format_args!("unterminated {triple}string literal (detected at line {detected}){hint}"),
         )
@@ -1484,12 +1468,13 @@ impl<'a> Lexer<'a> {
         } else {
             ""
         };
-        self.fail_at(
+        self.report(
             mode.start,
             fail_start,
             format_args!(
                 "unterminated {triple}{prefix}-string literal (detected at line {detected})"
             ),
+            Signal::Raised,
         )
     }
 

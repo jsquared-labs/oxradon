@@ -104,7 +104,7 @@ difference.
 | `PYTHON scripts/fuzz_strings.py RADON OXRADON` | f-/t-string concatenations, which decide `endline` |
 | `PYTHON -I scripts/check_acceptance.py OXRADON` | accepts exactly what `ast.parse` accepts (CPython 3.14 is the oracle; radon is not needed) |
 | `PYTHON -I scripts/check_identifiers.py OXRADON` | accepts a character in a name exactly when CPython 3.14 does (radon is not needed) |
-| `PYTHON -I scripts/check_lexer.py RADON OXRADON` | the port of CPython's lexer that runs before Ruff (`rawtok::prepass`) against CPython's own: tab indentation, format specs, numbers, brackets, names and strings, valid and not (`--record` rewrites `tests/golden/strict-lexer.json`) |
+| `PYTHON -I scripts/check_lexer.py RADON OXRADON` | the port of CPython's lexer that runs before Ruff (`rawtok::prepass`) against CPython's own: tab indentation, format specs, numbers, brackets, names and strings, valid and not; and, on a fixed list of files, the error reported when a file ends in a continuation or has an f-/t-string conversion error (`--record` rewrites `tests/golden/strict-lexer.json`) |
 | `PYTHON scripts/bench.py RADON OXRADON --command cc PATH` | speed, best of several runs |
 
 `scripts/chart.py` draws the README's chart from `docs/bench.json`. oxradon's bars are drawn 3

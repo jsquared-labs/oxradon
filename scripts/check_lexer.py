@@ -259,19 +259,33 @@ def compare(verdict, refusal, results):
             if results["hal"][1] == error:
                 return [], True
             return [("hal, where cc refuses the indentation", error, results["hal"][1])], False
+
+    def lexer_error(want, got):
+        # Where CPython reports the lexer's error, so must oxradon, to the letter.
+        # Where CPython's parser failed first and its error stands, oxradon has the
+        # lexer's or Ruff's, and Ruff's wording is not compared.
+        if verdict and want["error"] == message(verdict) and got != want:
+            return "the lexer's error"
+        return None
+
+    return compare_rejections(results, lexer_error), False
+
+
+def compare_rejections(results, error_problem):
+    """The problems in one file: each command must analyze it exactly as radon does, or
+    reject it where radon does. `error_problem(want, got)` names what is wrong with a
+    pair of errors, or returns None."""
     problems = []
     for command, (want, got) in results.items():
         if not is_error(want):
-            if want != got:
-                problems.append((f"{command}: radon analyzes it", want, got))
+            why = "radon analyzes it" if want != got else None
         elif not is_error(got):
-            problems.append((f"{command}: radon rejects it", want, got))
-        elif verdict and want["error"] == message(verdict) and got != want:
-            # Where CPython reports the lexer's error, so must oxradon, to the letter.
-            # Where CPython's parser failed first and its error stands, oxradon has the
-            # lexer's or Ruff's, and Ruff's wording is not compared.
-            problems.append((f"{command}: the lexer's error", want, got))
-    return problems, False
+            why = "radon rejects it"
+        else:
+            why = error_problem(want, got)
+        if why:
+            problems.append((f"{command}: {why}", want, got))
+    return problems
 
 
 def compare_exact(results):
@@ -285,16 +299,10 @@ def compare_exact(results):
 
 def compare_line_only(results):
     """Compare rejection and reported line number only (for parser-only wording latitude)."""
-    problems = []
-    for command, (want, got) in results.items():
-        if not is_error(want):
-            if want != got:
-                problems.append((f"{command}: radon analyzes it", want, got))
-        elif not is_error(got):
-            problems.append((f"{command}: radon rejects it", want, got))
-        elif error_line(want) != error_line(got):
-            problems.append((f"{command}: parser-error line", want, got))
-    return problems
+    return compare_rejections(
+        results,
+        lambda want, got: "parser-error line" if error_line(want) != error_line(got) else None,
+    )
 
 
 def compare_expected_diff(results, expected_radon, expected_oxradon):
@@ -497,6 +505,16 @@ def deterministic_cases():
         "invalid syntax (<unknown>, line 2)",
         "invalid digit '2' in binary literal (<unknown>, line 3)",
     ))
+    # A missing block, then a lexer error later on the next token's line: the parser's
+    # error stands (Ruff names the header's line, CPython the next token's).
+    add("kept_open", "missing_block_then_unclosed", "def f():\n    if a:\nx = (\n", "expected_diff", (
+        "expected an indented block after 'if' statement on line 2 (<unknown>, line 3)",
+        "Expected an indented block after `if` statement (<unknown>, line 2)",
+    ))
+    add("kept_open", "missing_block_then_linecont", "def f():\n    if a:\nx = 1 \\ 2\n", "expected_diff", (
+        "expected an indented block after 'if' statement on line 2 (<unknown>, line 3)",
+        "Expected an indented block after `if` statement (<unknown>, line 2)",
+    ))
     return cases
 
 
@@ -520,12 +538,11 @@ def run_deterministic(radon, rs):
         for filename, (family, name, raw, mode, extra) in meta.items():
             counts[family] = counts.get(family, 0) + 1
             results = {cmd: (want.get(filename), got.get(filename)) for cmd, (want, got) in cmd_outputs.items()}
-            if mode == "exact":
-                found = compare_exact(results)
-            elif mode == "line_only":
-                found = compare_line_only(results)
+            if mode == "expected_diff":
+                found = compare_expected_diff(results, *extra)
             else:
-                found = compare_expected_diff(results, extra[0], extra[1])
+                # A mode this does not know is a mistake in the table: fail on it.
+                found = {"exact": compare_exact, "line_only": compare_line_only}[mode](results)
             for why, want, got in found:
                 problems.append((f"{family}/{name}", why, raw, want, got))
 
