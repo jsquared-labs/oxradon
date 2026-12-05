@@ -15,6 +15,8 @@ Usage: python3 scripts/release.py COMMAND [ARGS]
                              and none is excluded (Cargo's own generated files allowed)
   crates-io VERSION CRATE    whether VERSION is on crates.io: `absent`, or `published` when its
                              checksum equals CRATE's SHA-256 (refused when it differs)
+  notes VERSION              CHANGELOG.md's entry for VERSION, the GitHub release notes (refused
+                             when there is no entry `## VERSION - YYYY-MM-DD`, or it is empty)
 
 The rules: one version source (Cargo.toml), six wheels,
 no sdist, and the published files are the tested files.
@@ -211,6 +213,26 @@ def crates_io(version, crate, fetch=None):
     return "published"
 
 
+def notes(version, changelog=ROOT / "CHANGELOG.md"):
+    """The text of CHANGELOG.md's entry for `version`: what follows its heading
+    `## VERSION - YYYY-MM-DD`, up to the next version's heading (`## ` and a digit), so an
+    entry may hold other `## ` lines, in a code sample for instance."""
+    lines = Path(changelog).read_text(encoding="utf-8").splitlines()
+    heading = re.compile(rf"## {re.escape(version)} - \d{{4}}-\d{{2}}-\d{{2}}")
+    starts = [i for i, line in enumerate(lines) if heading.fullmatch(line)]
+    if len(starts) != 1:
+        raise Refused(f"CHANGELOG.md has {len(starts)} entries `## {version} - YYYY-MM-DD`, not one")
+    body = []
+    for line in lines[starts[0] + 1:]:
+        if re.match(r"## \d", line):
+            break
+        body.append(line)
+    text = "\n".join(body).strip()
+    if not text:
+        raise Refused(f"CHANGELOG.md's entry for {version} is empty")
+    return text + "\n"
+
+
 def _fetch_json(url, open_url=urllib.request.urlopen, sleep=time.sleep, attempts=5):
     """The JSON at `url`, or None on 404. Timeouts, connection errors, 429 and 5xx are retried
     with backoff, so a registry hiccup doesn't fail a release that has already published."""
@@ -268,6 +290,8 @@ def main(argv):
         crate_list(listed, tracked)
     elif command == "crates-io" and len(args) == 2:
         _output(state=crates_io(*args))
+    elif command == "notes" and len(args) == 1:
+        print(notes(args[0]), end="")
     else:
         raise Refused(__doc__)
 
