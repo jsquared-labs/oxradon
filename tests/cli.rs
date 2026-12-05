@@ -717,3 +717,19 @@ fn an_unusable_pyproject_is_ignored() {
         );
     }
 }
+
+#[test]
+fn non_ascii_constant_name_reports_cpython_value_error() {
+    // radon 6.0.1 / CPython 3.14.10: `ast.parse` raises ValueError with no
+    // `(<unknown>, line N)` suffix on a non-ASCII name normalizing to None.
+    let fixture = "tests/fixtures/constant_name.py";
+    let msg = "identifier field can't represent 'None' constant";
+    let expected_json = format!("{{\"{fixture}\": {{\"error\": \"{msg}\"}}}}\n");
+    let expected_term = format!("{fixture}\n    ERROR: {msg}\n");
+
+    assert_eq!(run(&["cc", "-j", fixture], b"", &[]), expected_json);
+    assert_eq!(run(&["cc", fixture], b"", &[]), expected_term);
+    assert_eq!(run(&["hal", "-j", fixture], b"", &[]), expected_json);
+    assert_eq!(run(&["mi", "-j", fixture], b"", &[]), expected_json);
+    assert_eq!(run(&["mi", fixture], b"", &[]), expected_term);
+}

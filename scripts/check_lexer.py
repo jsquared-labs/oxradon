@@ -23,7 +23,8 @@ first. For every file:
 In addition, a deterministic suite compares `cc`, `hal` and `mi` (JSON plus
 terminal `cc`/`mi` and terminal `hal` continuation) on the
 continuation-EOF and interpolated-string conversion families, controls,
-displacement probes and kept-open expected differences. Every required family
+displacement probes, non-ASCII names that normalize to `None`, `True` or `False`,
+and kept-open expected differences. Every required family
 must record a non-zero number of checks.
 
 The one accepted difference in the random suite is the COMPATIBILITY.md row on
@@ -515,6 +516,77 @@ def deterministic_cases():
         "expected an indented block after 'if' statement on line 2 (<unknown>, line 3)",
         "Expected an indented block after `if` statement (<unknown>, line 2)",
     ))
+
+    # 8. Non-ASCII names that normalize to None, True or False: CPython's parser raises
+    # ValueError as it builds the name (`_PyPegen_new_identifier`), so the name's error
+    # wins over anything the parser has not reached yet, and loses to a parser error
+    # before it (a lexer error later in the file is then the file's error).
+    none, true, false = "\uff2e\uff4f\uff4e\uff45", "\uff34\uff52\uff55\uff45", "\uff26\uff41\uff4c\uff53\uff45"
+    for name, text in (
+        ("bare", f"{none}\n"),
+        ("bare_forced", f"# {{{{\n{none}\n"),
+        ("true_in_expr", f"x = 1 if {true} else 2\n"),
+        ("false_attribute", f"x.{false}\n"),
+        ("double_struck_n", "\u2115one\n"),
+        ("long_s", "Fal\u017fe\n"),
+        ("annotation", f"class C:\n    {none}: int\n"),
+        ("case_pattern", f"match x:\n    case {none}: pass\n"),
+        ("parameter", f"def f({none}): pass\n"),
+        ("keyword_argument", f"f({none}=1)\n"),
+        ("global", f"global {none}\n"),
+        ("import", f"import {none}\n"),
+        ("continuation", f"x = 1 +\\\n{none}\n"),
+        ("spec_field", f'f"{{x!r:{{{none}}}}}"\n'),
+        ("brace_route", f'f"{{x:{{y}}{{{{}}}}}}"\n{none}\n'),
+        ("conversion", f'f"{{x!{none}}}"\n'),
+        ("conversion_space", f'f"{{x! {none}}}"\n'),
+        ("tstr_conversion", f't"{{x!{none}}}"\n'),
+        ("conversion_then_0b2", f'f"""{{x!{none}\n0b2\n}}"""\n'),
+        ("unterminated_fstring", f'f"{{{none}\n'),
+        ("then_parser_error", f"{none} b\n"),
+        ("then_parser_error_next_line", f"{none}\na b\n"),
+        ("parser_error_on_name", f"x = 1 {none}\n"),
+        ("missing_comma_on_name", f"print(1 {none})\n"),
+        ("then_0b2", f"{none}\n0b2\n"),
+        ("then_0b2_tab", f"if x:\n\tpass\n{none}\n0b2\n"),
+        ("after_0b2_tab", f"if x:\n\tpass\n0b2\n{none}\n"),
+        ("after_0b2_same_line", f"x = 0b2 + {none}\n"),
+        ("after_future_error", f"from __future__ import nope\n{none}\n"),
+        ("then_paren_limit", f"{none}\n" + "(" * 201 + "\n"),
+        ("unclosed_paren", f"x = (\n{none}\n"),
+        ("unclosed_call", f"print({none} if\n"),
+        ("parser_error_then_name_0b2", f"a b\n{none}\n0b2\n"),
+        ("parser_error_then_name_0b2_tab", f"if x:\n\tpass\na b\n{none}\n0b2\n"),
+        ("unclosed_def_then_name_0b2", f"def f(:\n    pass\n{none}\n0b2\n"),
+        ("parser_error_then_name_unterminated", f'x = 1 +\n{none}\n"abc\n'),
+        ("missing_block_on_name_0b2", f"if x:\n{none}\n0b2\n"),
+        ("method_name_then_errors", f"class C:\n    def {none}(self): pass\nx = 1 +\n0b2\n"),
+        ("control_suffix", f"{none}_ = 1\n"),
+        ("control_comment_string", f'# {none}\nx = "{none}"\n'),
+        ("control_spec_text", f'f"{{x:{{y}}{{{{{none}}}}}}}"\n'),
+        ("control_fullwidth_if", "\uff49\uff46 = 1\n"),
+    ):
+        add("constant_name", name, text)
+    # Ruff's wording on the same line where CPython's parser stops before the name.
+    for name, text in (
+        ("after_parser_error", f"a b\n{none}\n"),
+        ("after_trailing_operator", f"a = 1 +\n{none}\n"),
+        ("after_header_error", f"if a b:\n    {none}\n"),
+        ("missing_block_on_name", f"if x:\n{none}\n"),
+        ("after_missing_comma", f"x = (1 2\n     {none})\n"),
+        ("after_semicolon", f"a b; {none}\n"),
+        ("after_unclosed_def", f"def f(:\n    {none}\n"),
+    ):
+        add("constant_name", name, text, "line_only")
+    # Which of the two CPython reports here depends on its error-recovery rules.
+    add("kept_open", "constant_name_after_error_same_line", f"a b {none}\n", "expected_diff", (
+        "identifier field can't represent 'None' constant",
+        "Simple statements must be separated by newlines or semicolons (<unknown>, line 1)",
+    ))
+    add("kept_open", "constant_name_import_after_module", f"import a {none}\n", "expected_diff", (
+        "invalid syntax (<unknown>, line 1)",
+        "identifier field can't represent 'None' constant",
+    ))
     return cases
 
 
@@ -552,6 +624,7 @@ def run_deterministic(radon, rs):
             ("two_bs_forced", b"# {{\n\\\n\\\n"),
             ("fstr_conv_0b2", b'f"""{x!z\n0b2\n}"""\n'),
             ("fstr_conv_0b2_forced", b'# {{\nf"""{x!z\n0b2\n}"""\n'),
+            ("constant_name", "\uff2e\uff4f\uff4e\uff45\n".encode("utf-8")),
         ]
         valid_name = "zz_valid.py"
         Path(tmp, valid_name).write_text("def ok(a):\n    return a + 1\n", encoding="utf-8")
@@ -642,7 +715,7 @@ def main():
     det_counts, det_problems = run_deterministic(radon, rs)
     det_counts["generated_eof"] = gen_eof
     required = ("generated_eof", "cont_eof", "conv_reported", "conv_fixed", "conv_standalone",
-                "conv_controls", "displacement", "kept_open", "cli_terminal")
+                "conv_controls", "displacement", "kept_open", "constant_name", "cli_terminal")
     for fam in required:
         if det_counts.get(fam, 0) == 0:
             det_problems.append((fam, "zero comparisons in required family", b"", ">= 1", 0))
