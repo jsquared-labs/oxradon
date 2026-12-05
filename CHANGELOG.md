@@ -3,6 +3,22 @@
 Each release's changes. An entry is written when its version is released, and the release
 workflow publishes it as the GitHub release notes.
 
+## 0.1.1 - 2026-12-05
+
+The error reported for a file Python itself rejects now matches radon's in more cases. Output
+for files that parse is unchanged.
+
+- A file that ends inside backslash continuation lines names the same line as radon's error
+  ([#1](https://github.com/jsquared-labs/oxradon/issues/1)).
+- An f-string or t-string conversion error, such as `f"{x!z}"` or `f"{x!:}"`, has CPython's
+  wording, and wins over a later error inside the same string, as in radon
+  ([#1](https://github.com/jsquared-labs/oxradon/issues/1)).
+- A name with non-ASCII characters that normalizes to `None`, `True` or `False`, such as
+  `Ｎｏｎｅ = 1`, makes the file an error, as in radon, instead of being analyzed
+  ([#7](https://github.com/jsquared-labs/oxradon/issues/7)).
+- radon's license notice moves to its own file, `LICENSE-radon`, beside oxradon's `LICENSE`.
+  Both ship in the crate and the wheels.
+
 ## 0.1.0 - 2026-11-16
 
 The first release.

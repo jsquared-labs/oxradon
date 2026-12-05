@@ -1,6 +1,6 @@
 [package]
 name = "oxradon"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 # The oldest Rust the pinned Ruff parser crates accept; the tests pass on it.
 rust-version = "1.97"

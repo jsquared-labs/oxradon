@@ -146,6 +146,15 @@ The scripts in `scripts/` compare oxradon with a real radon install.
 [CONTRIBUTING.md](https://github.com/jsquared-labs/oxradon/blob/main/CONTRIBUTING.md) explains
 the setup and what a change has to pass.
 
+## Support
+
+oxradon is maintained on a best-effort basis. Issues and pull requests are read, but there is no
+promised response time. A file where oxradon's output differs from radon's comes first, since
+matching radon is the point; the
+["Output differs from radon"](https://github.com/jsquared-labs/oxradon/issues/new?template=difference.yml)
+form asks for what's needed to reproduce it. Security problems go through
+[SECURITY.md](https://github.com/jsquared-labs/oxradon/blob/main/SECURITY.md), not a public issue.
+
 ## How it was built
 
 oxradon was written with AI coding assistants (Claude and Codex). Where radon's behavior was
