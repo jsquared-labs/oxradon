@@ -2,7 +2,8 @@
 
 Thanks for wanting to help. oxradon is a port of radon 6.0.1 running on CPython 3.14.10, and the
 aim is output that matches radon's byte for byte. Most questions about a change come back to
-that aim.
+that aim. Taking part in the project means following its
+[code of conduct](https://github.com/jsquared-labs/oxradon/blob/main/CODE_OF_CONDUCT.md).
 
 ## What oxradon promises
 
@@ -153,9 +154,14 @@ Releases are made by `.github/workflows/release.yml`, from a tag `vX.Y.Z` that m
 builds six wheels (Linux x86-64 and ARM, glibc and musl; macOS ARM and Intel) and the crate,
 installs each wheel and runs the whole test suite against the installed binary
 (`scripts/smoke_wheel.sh`), and then publishes those exact files: crates.io first, then PyPI,
-each only after a maintainer approves it in the run. The job summary lists every file and its
-SHA-256 before approval. Its rules and checks are in `scripts/release.py`, with tests in
-`scripts/test_release.py` (`python3 -m unittest discover -s scripts -p test_release.py`).
+each only after a maintainer approves it in the run. Last, it creates the GitHub release. The
+job summary lists every file and its SHA-256 before approval. Its rules and checks are in
+`scripts/release.py`, with tests in `scripts/test_release.py`
+(`python3 -m unittest discover -s scripts -p test_release.py`).
+
+Before tagging, add the version's entry to `CHANGELOG.md`, headed `## X.Y.Z - YYYY-MM-DD`: the
+workflow refuses a tag without one, and the entry becomes the GitHub release's notes. A
+pre-release needs its own entry, such as `## 0.2.0-rc.1 - YYYY-MM-DD`.
 
 If an upload fails, re-run the failed jobs of the same run. Don't start a new run for a version
 that has started: it would build new files, and the registries would hold files that weren't

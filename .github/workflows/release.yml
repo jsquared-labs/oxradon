@@ -3,7 +3,8 @@ name: Release
 # Builds, tests and publishes oxradon. The rules:
 # - jsquared-labs/oxradon-ci, started by hand, with a pre-release version: TestPyPI only;
 # - jsquared-labs/oxradon, on the tag v<Cargo.toml version>: crates.io, then PyPI, each waiting
-#   for a maintainer's approval in its GitHub environment;
+#   for a maintainer's approval in its GitHub environment, then the GitHub release, whose notes
+#   are the version's CHANGELOG.md entry;
 # - anything else stops in the first job.
 # Every wheel is built once, tested as installed, and published byte for byte as tested. Jobs that
 # can publish compile nothing. To recover from a failed upload, re-run the failed jobs of the same
@@ -45,6 +46,10 @@ jobs:
       - run: python3 -m unittest discover -s scripts -p test_release.py
       - id: route
         run: python3 scripts/release.py route
+      # The GitHub release's notes are the version's CHANGELOG.md entry: refuse a tag without one
+      # before anything is built.
+      - if: steps.route.outputs.destination == 'production'
+        run: python3 scripts/release.py notes "${{ steps.route.outputs.version }}"
 
   tests:
     needs: guard
@@ -426,3 +431,27 @@ jobs:
       - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
           packages-dir: dist
+
+  github-release:
+    needs: [guard, publish-pypi]
+    if: needs.guard.outputs.destination == 'production'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # The release is made on the existing tag (--verify-tag: never create one). Re-running the
+      # job leaves a release that already exists as it is.
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.guard.outputs.version }}
+        run: |
+          python3 scripts/release.py notes "$VERSION" > "$RUNNER_TEMP/notes.md"
+          if gh release view "v$VERSION" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "The release v$VERSION already exists."
+            exit 0
+          fi
+          pre=()
+          if [[ "$VERSION" == *-* ]]; then pre=(--prerelease); fi
+          gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --verify-tag "${pre[@]}" \
+            --title "oxradon $VERSION" --notes-file "$RUNNER_TEMP/notes.md"

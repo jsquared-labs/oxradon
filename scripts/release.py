@@ -3,7 +3,7 @@
 Usage: python3 scripts/release.py COMMAND [ARGS]
 
   route                      decide the destination from the GitHub environment (see ROUTES)
-  check-wheel WHEEL VERSION  the wheel holds only the binary, metadata and license, at VERSION
+  check-wheel WHEEL VERSION  the wheel holds only the binary, metadata and licenses, at VERSION
   smoke-record PLATFORM WHEEL INSTALLED OUT VERSION
                              after the tests passed on INSTALLED: write a record tying the
                              wheel's hash to the binary that was tested
@@ -15,6 +15,8 @@ Usage: python3 scripts/release.py COMMAND [ARGS]
                              and none is excluded (Cargo's own generated files allowed)
   crates-io VERSION CRATE    whether VERSION is on crates.io: `absent`, or `published` when its
                              checksum equals CRATE's SHA-256 (refused when it differs)
+  notes VERSION              CHANGELOG.md's entry for VERSION, the GitHub release notes (refused
+                             when there is no entry `## VERSION - YYYY-MM-DD`, or it is empty)
 
 The rules: one version source (Cargo.toml), six wheels,
 no sdist, and the published files are the tested files.
@@ -110,7 +112,7 @@ def check_wheel(path, version):
     data = f"oxradon-{version}.data"
     info = f"oxradon-{version}.dist-info"
     allowed = {f"{data}/scripts/oxradon", f"{info}/METADATA", f"{info}/WHEEL", f"{info}/RECORD",
-               f"{info}/licenses/LICENSE"}
+               f"{info}/licenses/LICENSE", f"{info}/licenses/LICENSE-radon"}
     with zipfile.ZipFile(path) as z:
         names = set(z.namelist())
         extra = {n for n in names - allowed if not re.fullmatch(rf"{re.escape(info)}/sboms/[\w.-]+\.json", n)}
@@ -187,7 +189,7 @@ def verify_dist(dist, manifest_path):
 # Cargo writes these into every package; they are not in git.
 CARGO_GENERATED = {"Cargo.toml", "Cargo.toml.orig", ".cargo_vcs_info.json"}
 # Kept out of the crate by Cargo.toml's `exclude`; a regression there is refused here.
-NOT_IN_CRATE = ("scripts/", "site/", ".github/", "REVIEW-NOTE.md", "pyproject.toml", "clippy.toml")
+NOT_IN_CRATE = ("scripts/", ".github/", "pyproject.toml", "clippy.toml")
 
 
 def crate_list(listed, tracked):
@@ -209,6 +211,26 @@ def crates_io(version, crate, fetch=None):
     if remote != sha256(crate):
         raise Refused(f"oxradon {version} on crates.io ({remote}) differs from the tested crate")
     return "published"
+
+
+def notes(version, changelog=ROOT / "CHANGELOG.md"):
+    """The text of CHANGELOG.md's entry for `version`: what follows its heading
+    `## VERSION - YYYY-MM-DD`, up to the next version's heading (`## ` and a digit), so an
+    entry may hold other `## ` lines, in a code sample for instance."""
+    lines = Path(changelog).read_text(encoding="utf-8").splitlines()
+    heading = re.compile(rf"## {re.escape(version)} - \d{{4}}-\d{{2}}-\d{{2}}")
+    starts = [i for i, line in enumerate(lines) if heading.fullmatch(line)]
+    if len(starts) != 1:
+        raise Refused(f"CHANGELOG.md has {len(starts)} entries `## {version} - YYYY-MM-DD`, not one")
+    body = []
+    for line in lines[starts[0] + 1:]:
+        if re.match(r"## \d", line):
+            break
+        body.append(line)
+    text = "\n".join(body).strip()
+    if not text:
+        raise Refused(f"CHANGELOG.md's entry for {version} is empty")
+    return text + "\n"
 
 
 def _fetch_json(url, open_url=urllib.request.urlopen, sleep=time.sleep, attempts=5):
@@ -268,6 +290,8 @@ def main(argv):
         crate_list(listed, tracked)
     elif command == "crates-io" and len(args) == 2:
         _output(state=crates_io(*args))
+    elif command == "notes" and len(args) == 1:
+        print(notes(args[0]), end="")
     else:
         raise Refused(__doc__)
 

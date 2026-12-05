@@ -27,6 +27,7 @@ def make_wheel(directory, platform, version=V, binary=b"bin", extra=None, meta_v
         z.writestr(f"{info}/WHEEL", "Wheel-Version: 1.0\n")
         z.writestr(f"{info}/RECORD", "")
         z.writestr(f"{info}/licenses/LICENSE", "MIT")
+        z.writestr(f"{info}/licenses/LICENSE-radon", "MIT")
         z.writestr(f"{info}/sboms/oxradon.cyclonedx.json", "{}")
         if extra:
             z.writestr(extra, "x")
@@ -153,6 +154,31 @@ class Crate(unittest.TestCase):
             self.assertEqual(release.crates_io("0.1.0", crate, fetch=lambda url: same), "published")
             with self.assertRaises(Refused):
                 release.crates_io("0.1.0", crate, fetch=lambda url: {"version": {"checksum": "0" * 64}})
+
+
+class Notes(unittest.TestCase):
+    def changelog(self, text):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = Path(tmp.name) / "CHANGELOG.md"
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    def test_the_entry_between_headings(self):
+        path = self.changelog(
+            "# Changelog\n\nIntro.\n\n## 0.1.10 - 2026-12-01\n\nTen.\n\n"
+            "## 0.1.1 - 2026-11-20\n\n- One.\n- Two.\n\n```\n## not a heading\n```\n\n"
+            "## 0.1.0 - 2026-11-16\n\nFirst.\n"
+        )
+        self.assertEqual(release.notes("0.1.1", path), "- One.\n- Two.\n\n```\n## not a heading\n```\n")
+        self.assertEqual(release.notes("0.1.0", path), "First.\n")
+        self.assertEqual(release.notes("0.1.10", path), "Ten.\n")
+
+    def test_refuses_a_missing_undated_or_empty_entry(self):
+        path = self.changelog("# Changelog\n\n## 0.1.1\n\nUndated.\n\n## 0.1.0 - 2026-11-16\n\n## 0.0.9 - 2026-11-01\n\nOld.\n")
+        for version in ("0.1.1", "0.1.0", "0.2.0"):
+            with self.assertRaises(Refused):
+                release.notes(version, path)
 
 
 class Fetch(unittest.TestCase):

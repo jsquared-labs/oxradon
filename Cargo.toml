@@ -12,7 +12,7 @@ keywords = ["python", "complexity", "metrics", "radon", "cli"]
 categories = ["command-line-utilities", "development-tools"]
 # The crate ships the source and the tests with their recordings. The scripts
 # compare against a local radon install and are only useful from a checkout.
-exclude = ["/scripts/", "/clippy.toml", "/.gitignore", "/REVIEW-NOTE.md", "/site/", "/pyproject.toml", "/.github/"]
+exclude = ["/scripts/", "/clippy.toml", "/.gitignore", "/pyproject.toml", "/.github/"]
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
